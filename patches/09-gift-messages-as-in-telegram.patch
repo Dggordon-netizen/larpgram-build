@@ -1,0 +1,116 @@
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index fd15623..acdbd92 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -1693,18 +1693,20 @@ extension LocalVisuals {
+         if case let .unique(unique) = gift {
+             gift = .unique(unique.withLocalOwner(toPeerId))
+         }
+-        LocalVisualsHub.shared.share(account: account, to: toPeerId, gift: gift, text: text, hidden: hideName, transferred: false, prepaidUpgrade: prepaidUpgrade)
+-        self.addGiftMessage(account: account, peerId: toPeerId, action: self.giftAction(gift, text: text, entities: entities, hideName: hideName, isTransferred: false))
++        let resalePrice = kind == .resale ? price : nil
++        LocalVisualsHub.shared.share(account: account, to: toPeerId, gift: gift, text: text, hidden: hideName, transferred: false, prepaidUpgrade: prepaidUpgrade, price: resalePrice)
++        self.addGiftMessage(account: account, peerId: toPeerId, action: self.giftAction(gift, text: text, entities: entities, hideName: hideName, isTransferred: false, price: resalePrice, paidUpgrade: prepaidUpgrade))
+         return .single(.done(receiptMessageId: nil, subscriptionPeerId: nil, uniqueStarGift: nil))
+     }
+ 
+-    func giftAction(_ gift: StarGift, text: String?, entities: [MessageTextEntity]?, hideName: Bool, isTransferred: Bool) -> TelegramMediaActionType {
++    /// `price` is of a gift bought second-hand or sold through an offer: without it Telegram calls the gift transferred.
++    func giftAction(_ gift: StarGift, text: String?, entities: [MessageTextEntity]?, hideName: Bool, isTransferred: Bool, price: CurrencyAmount? = nil, fromOffer: Bool = false, paidUpgrade: Bool = false) -> TelegramMediaActionType {
+         let text = text?.isEmpty == true ? nil : text
+         switch gift {
+         case let .generic(value):
+-            return .starGift(gift: gift, convertStars: value.convertStars, text: text, entities: entities, nameHidden: hideName, savedToProfile: false, converted: false, upgraded: false, canUpgrade: false, upgradeStars: nil, isRefunded: false, isPrepaidUpgrade: false, upgradeMessageId: nil, peerId: nil, senderId: nil, savedId: nil, prepaidUpgradeHash: nil, giftMessageId: nil, upgradeSeparate: false, isAuctionAcquired: false, toPeerId: nil, number: nil)
++            return .starGift(gift: gift, convertStars: value.convertStars, text: text, entities: entities, nameHidden: hideName, savedToProfile: false, converted: false, upgraded: false, canUpgrade: false, upgradeStars: paidUpgrade ? value.upgradeStars : nil, isRefunded: false, isPrepaidUpgrade: false, upgradeMessageId: nil, peerId: nil, senderId: nil, savedId: nil, prepaidUpgradeHash: nil, giftMessageId: nil, upgradeSeparate: false, isAuctionAcquired: false, toPeerId: nil, number: nil)
+         case .unique:
+-            return .starGiftUnique(gift: gift, isUpgrade: false, isTransferred: isTransferred, savedToProfile: false, canExportDate: nil, transferStars: nil, isRefunded: false, isPrepaidUpgrade: false, peerId: nil, senderId: nil, savedId: nil, resaleAmount: nil, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: false, fromOffer: false, canCraftAt: nil, isCrafted: false, text: text, entities: entities, nameHidden: hideName)
++            return .starGiftUnique(gift: gift, isUpgrade: false, isTransferred: isTransferred, savedToProfile: false, canExportDate: nil, transferStars: nil, isRefunded: false, isPrepaidUpgrade: false, peerId: nil, senderId: nil, savedId: nil, resaleAmount: price, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: false, fromOffer: fromOffer, canCraftAt: nil, isCrafted: false, text: text, entities: entities, nameHidden: hideName)
+         }
+     }
+ 
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
+index ad123da..29a6de4 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
+@@ -692,11 +692,11 @@ extension LocalVisualsHub {
+         let _ = self.deliver(account: account, to: peerId, id: UUID().uuidString, event: event).start()
+     }
+ 
+-    func share(account: Account, to peerId: PeerId, gift: StarGift, text: String?, hidden: Bool, transferred: Bool, prepaidUpgrade: Bool = false) {
++    func share(account: Account, to peerId: PeerId, gift: StarGift, text: String?, hidden: Bool, transferred: Bool, prepaidUpgrade: Bool = false, price: CurrencyAmount? = nil) {
+         guard let gift = SharedGift(gift, from: nil, date: LocalVisuals.timestamp(), text: text, hidden: hidden, pinned: false) else {
+             return
+         }
+-        self.share(account: account, to: peerId, event: SharedEvent(gift: gift, transferred: transferred, prepaidUpgrade: prepaidUpgrade ? true : nil))
++        self.share(account: account, to: peerId, event: SharedEvent(gift: gift, transferred: transferred, prepaidUpgrade: prepaidUpgrade ? true : nil, price: price.map { SharedEvent.Price($0) }))
+     }
+ }
+ 
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+index 13089e6..bd0562e 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+@@ -292,7 +292,7 @@ extension LocalVisuals {
+             })
+             let answer: TelegramMediaActionType
+             if accept {
+-                answer = self.giftAction(.unique(unique.withLocalOwner(messageId.peerId)), text: nil, entities: nil, hideName: false, isTransferred: true)
++                answer = self.giftAction(.unique(unique.withLocalOwner(messageId.peerId)), text: nil, entities: nil, hideName: false, isTransferred: false, price: amount, fromOffer: true)
+             } else {
+                 answer = .starGiftPurchaseOfferDeclined(gift: gift, amount: amount, hasExpired: false)
+             }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+index 16e4e12..e916b57 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+@@ -173,7 +173,7 @@ extension LocalVisuals {
+             if isNew {
+                 self.addGift(peerId: peerId, gift: gift, fromPeerId: isHidden ? nil : senderId, text: shared.text, entities: nil, nameHidden: isHidden, date: date, prepaidUpgrade: event.prepaidUpgrade == true)
+             }
+-            return self.storeReceived(account: account, event: id, from: senderId, date: date, action: self.giftAction(gift, text: shared.text, entities: nil, hideName: isHidden, isTransferred: event.transferred == true))
++            return self.storeReceived(account: account, event: id, from: senderId, date: date, action: self.giftAction(gift, text: shared.text, entities: nil, hideName: isHidden, isTransferred: event.transferred == true, price: event.price?.value))
+             |> map { true }
+         }
+     }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWire.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWire.swift
+index 375ef63..a28d42b 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWire.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWire.swift
+@@ -113,10 +113,27 @@ struct SharedEvent: Codable, Equatable {
+         var comment: String?
+     }
+ 
++    /// Of a gift bought second-hand. The mod of its author neither sends it nor minds it.
++    struct Price: Codable, Equatable {
++        /// Stars, or nanograms.
++        @ExactInt64 var amount: Int64
++        var isTon: Bool?
++
++        init(_ value: CurrencyAmount) {
++            self.amount = value.amount.value
++            self.isTon = value.currency == .ton ? true : nil
++        }
++
++        var value: CurrencyAmount {
++            return CurrencyAmount(amount: StarsAmount(value: self.amount, nanos: 0), currency: self.isTon == true ? .ton : .stars)
++        }
++    }
++
+     var gift: SharedGift?
+     var transferred: Bool?
+     /// The sender paid for the upgrade.
+     var prepaidUpgrade: Bool?
++    var price: Price?
+     var grams: Grams?
+ 
+     /// Limits for values written by someone else.
+@@ -127,6 +144,9 @@ struct SharedEvent: Codable, Equatable {
+         guard let gift = self.gift else {
+             return false
+         }
++        if let price = self.price, price.amount <= 0 || price.amount > 1_000_000_000_000_000_000 {
++            return false
++        }
+         return (gift.text?.count ?? 0) <= 256 && (gift.unique.map { $0.number > 0 && $0.total > 0 && $0.slug.count <= 64 && $0.title.count <= 64 } ?? true)
+     }
+ }
