@@ -123,17 +123,19 @@ def typed_keys():
 
 
 def find_keys(text):
-    """Ключи в скопированном тексте: в нём вся страница сайта или один ключ."""
+    """Ключи в скопированном тексте: в нём страница сайта, сообщение с обоими ключами или один ключ."""
     found = {}
     match = re.search(rf'(?<![0-9A-Za-z]){API_HASH.pattern}(?![0-9A-Za-z])', text)
     if match:
         found['api_hash'] = match[0]
         text = text.replace(match[0], ' ')
-    # Одинокое число короче шести цифр может оказаться кодом для входа.
-    match = (re.search(rf'api_id\D{{0,200}}?(?<![0-9A-Za-z])({API_ID.pattern})(?![0-9A-Za-z])', text)
-             or re.fullmatch(r'\s*([1-9][0-9]{5,9})\s*', text))
+    match = re.search(rf'api_id\D{{0,200}}?(?<![0-9A-Za-z])({API_ID.pattern})(?![0-9A-Za-z])', text)
+    # Без подписи верим только одинокому числу. Короче шести цифр может оказаться код для входа.
+    numbers = re.findall(r'(?<![0-9A-Za-z+])[1-9][0-9]{5,9}(?![0-9A-Za-z])', text)
     if match:
         found['api_id'] = match[1]
+    elif len(numbers) == 1 and (found or text.strip() == numbers[0]):
+        found['api_id'] = numbers[0]
     return found
 
 
@@ -143,8 +145,8 @@ def clipboard():
 
 
 def copied_keys(hours=3):
-    print('Жду ключи со страницы https://my.telegram.org/apps')
-    print('Нажми там на скрытый api_hash, чтобы он открылся, потом Cmd+A и Cmd+C.')
+    print('Жду ключи: выдели api_id и api_hash и нажми Cmd+C, сразу оба или по одному.')
+    print('На странице https://my.telegram.org/apps сначала нажми на скрытый api_hash, чтобы он открылся.')
     print('Сюда ничего вставлять не надо. Остановить: Ctrl+C.', flush=True)
     seen = clipboard()
     found = find_keys(seen)
@@ -163,7 +165,7 @@ def copied_keys(hours=3):
         found.update(new)
         if new and len(found) < 2:
             left = 'api_hash' if 'api_id' in found else 'api_id'
-            print(f'Есть {", ".join(found)}. Не хватает {left}: открой его на странице и скопируй ещё раз.', flush=True)
+            print(f'Есть {", ".join(found)}. Не хватает {left}: скопируй и его.', flush=True)
     if clipboard() == seen:
         run('pbcopy', input=b'')
     return found
