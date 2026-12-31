@@ -1,0 +1,52 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 98bc3a7..835eef3 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -332,7 +332,7 @@ private func localVisualsEntries(state: LocalVisuals.State, isConnected: Bool, s
+     addTabs()
+ 
+     add(8, .button(.clearAll, "Очистить всё оформление", true))
+-    add(8, .footer("Larpgram \(LocalVisualsUpdate.version)"))
++    add(8, .footer("Larpgram \(LocalVisualsUpdate.version), своя сборка"))
+     return entries
+ }
+ 
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index ed0a7b4..910e322 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -157,7 +157,6 @@ final class AuthorizedApplicationContext {
+     private var showNewsTabDisposable: Disposable?
+     private var localTabsDisposable: Disposable?
+     private var localBanDisposable: Disposable?
+-    private var localUpdateDisposable: Disposable?
+     private var enablePostboxTransactionsDiposable: Disposable?
+     
+     init(sharedApplicationContext: SharedApplicationContext, mainWindow: Window1, context: AccountContextImpl, accountManager: AccountManager<TelegramAccountManagerTypes>, showCallsTab: Bool, reinitializedNotificationSettings: @escaping () -> Void) {
+@@ -869,18 +868,6 @@ final class AuthorizedApplicationContext {
+             presentLocalVisualsWelcome(context: self.context)
+         }
+ 
+-        self.localUpdateDisposable = (LocalVisualsUpdate.available()
+-        |> deliverOnMainQueue).start(next: { [weak self] info in
+-            guard let self else {
+-                return
+-            }
+-            LocalVisualsUpdate.markShown(info)
+-            let controller = updateInfoController(context: self.context, appUpdateInfo: info, openModPage: { [weak self] in
+-                self?.context.sharedContext.applicationBindings.openUrl(LocalVisualsUpdate.page)
+-            })
+-            self.mainWindow.present(controller, on: .update)
+-        })
+-
+         // The root controller was built with the first value.
+         var isInitial = true
+         self.localTabsDisposable = (LocalVisuals.shared.signal(peerId: context.account.peerId)
+@@ -913,7 +900,6 @@ final class AuthorizedApplicationContext {
+         self.showNewsTabDisposable?.dispose()
+         self.localTabsDisposable?.dispose()
+         self.localBanDisposable?.dispose()
+-        self.localUpdateDisposable?.dispose()
+         self.context.account.shouldKeepOnlinePresence.set(.single(false))
+         self.context.account.shouldBeServiceTaskMaster.set(.single(.never))
+         self.loggedOutDisposable.dispose()

@@ -1,0 +1,29 @@
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftOptionsScreen/Sources/GiftOptionsScreen.swift b/submodules/TelegramUI/Components/Gifts/GiftOptionsScreen/Sources/GiftOptionsScreen.swift
+index 7798147..8926a20 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftOptionsScreen/Sources/GiftOptionsScreen.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftOptionsScreen/Sources/GiftOptionsScreen.swift
+@@ -234,7 +234,7 @@ final class GiftOptionsScreenComponent: Component {
+                             }
+                             sortedGifts = updatedGifts
+                         }
+-                        var filteredGifts: [StarGift] = sortedGifts.filter {
++                        let filteredGifts: [StarGift] = sortedGifts.filter {
+                             switch self.starsFilter {
+                             case .all:
+                                 return true
+@@ -267,15 +267,6 @@ final class GiftOptionsScreenComponent: Component {
+                             }
+                             return false
+                         }
+-                        // The market opens from the tab of collectibles; here a sold out gift is bought at its own price.
+-                        if self.starsFilter != .resale, let component = self.component, component.peerId.namespace != Namespaces.Peer.CloudChannel {
+-                            filteredGifts = filteredGifts.map { gift in
+-                                if case let .generic(value) = gift {
+-                                    return .generic(LocalVisuals.shared.onSale(value, accountPeerId: component.context.account.peerId, isPremium: component.context.isPremium))
+-                                }
+-                                return gift
+-                            }
+-                        }
+                         self._effectiveStarGifts = (filteredGifts, self.starsFilter, state.starGiftsVersion)
+                         return filteredGifts
+                     }

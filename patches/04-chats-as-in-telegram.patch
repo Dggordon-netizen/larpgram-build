@@ -1,0 +1,84 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 1a75944..9934ada 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -316,8 +316,8 @@ private func localVisualsEntries(state: LocalVisuals.State, isConnected: Bool, s
+     add(4, .footer(LocalVisuals.ghostFooter))
+ 
+     add(4, .header("ИСТОРИЯ"))
+-    add(4, .toggle(.keepsDeleted, "Сохранять удалённые сообщения", state.keepsDeleted != false))
+-    add(4, .toggle(.keepsEdited, "Сохранять историю правок", state.keepsEdited != false))
++    add(4, .toggle(.keepsDeleted, "Сохранять удалённые сообщения", state.keepsDeleted == true))
++    add(4, .toggle(.keepsEdited, "Сохранять историю правок", state.keepsEdited == true))
+     add(4, .toggle(.hidesAds, "Скрыть рекламу в каналах", state.hidesAds == true))
+     add(4, .footer(LocalVisuals.historyFooter))
+ 
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 673c065..cad3720 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -202,8 +202,8 @@ public final class LocalVisuals {
+     let confirmed = Atomic<Extra?>(value: nil)
+     private let ghosts = Atomic<[Int64: Set<GhostKind>]>(value: [:])
+     private let adFreeIds = Atomic<Set<Int64>>(value: Set())
+-    private let forgetsDeletedIds = Atomic<Set<Int64>>(value: Set())
+-    private let forgetsEditedIds = Atomic<Set<Int64>>(value: Set())
++    private let keepsDeletedIds = Atomic<Set<Int64>>(value: Set())
++    private let keepsEditedIds = Atomic<Set<Int64>>(value: Set())
+ 
+     private let lock = NSRecursiveLock()
+     private var states: [Int64: State] = [:]
+@@ -309,8 +309,8 @@ public final class LocalVisuals {
+             return current
+         }
+         mark(self.adFreeIds, state.hidesAds == true)
+-        mark(self.forgetsDeletedIds, state.keepsDeleted == false)
+-        mark(self.forgetsEditedIds, state.keepsEdited == false)
++        mark(self.keepsDeletedIds, state.keepsDeleted == true)
++        mark(self.keepsEditedIds, state.keepsEdited == true)
+         let _ = self.walletIds.modify { current in
+             return state.isEnabled && state.ton != nil ? current.union([id]) : current.subtracting([id])
+         }
+@@ -476,12 +476,14 @@ public final class LocalVisuals {
+         return self.ghosts.with { $0.values.contains(where: { $0.contains(kind) }) }
+     }
+ 
++    /// Off until the owner turns it on: a deleted message disappears, as in Telegram.
+     var keepsDeletedMessages: Bool {
+-        return self.forgetsDeletedIds.with { $0.isEmpty }
++        return self.keepsDeletedIds.with { !$0.isEmpty }
+     }
+ 
++    /// Off until the owner turns it on: an edited message has the words of Telegram next to its time.
+     var keepsEditedMessages: Bool {
+-        return self.forgetsEditedIds.with { $0.isEmpty }
++        return self.keepsEditedIds.with { !$0.isEmpty }
+     }
+ 
+     func verification(_ peerId: PeerId) -> PeerVerification? {
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index bf5f86e..435c6a6 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -1384,21 +1384,6 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+                 })
+             })))
+         }
+-        if message.id.namespace == Namespaces.Message.Cloud {
+-            let details = LocalVisuals.details(message, languageCode: localLanguage)
+-            actions.append(.action(ContextMenuActionItem(text: LocalVisuals.detailsTitle(languageCode: localLanguage), icon: { theme in
+-                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Info"), color: theme.actionSheet.primaryTextColor)
+-            }, action: { c, _ in
+-                c?.dismiss(completion: {
+-                    controllerInteraction.presentController(textAlertController(context: context, title: LocalVisuals.detailsTitle(languageCode: localLanguage), text: details, actions: [
+-                        TextAlertAction(type: .genericAction, title: chatPresentationInterfaceState.strings.Conversation_ContextMenuCopy, action: {
+-                            UIPasteboard.general.string = details
+-                        }),
+-                        TextAlertAction(type: .defaultAction, title: chatPresentationInterfaceState.strings.Common_OK, action: {})
+-                    ]), nil)
+-                })
+-            })))
+-        }
+         let keptIds = (selectAll ? messages : [message]).filter(\.isLocallyKept).map(\.id)
+         if !keptIds.isEmpty {
+             actions.append(.action(ContextMenuActionItem(text: LocalVisuals.removeKeptTitle(languageCode: localLanguage), icon: { theme in

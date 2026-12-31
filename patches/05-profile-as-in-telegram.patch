@@ -1,0 +1,127 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 9934ada..98bc3a7 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -303,6 +303,7 @@ private func localVisualsEntries(state: LocalVisuals.State, isConnected: Bool, s
+     if LocalVisuals.changesRealGifts(state) {
+         add(3, .button(.resetRealGifts, "Вернуть подарки как в Telegram", true))
+     }
++    add(3, .toggle(.extra(.arrangesGifts), LocalVisuals.Extra.arrangesGifts.title, state.has(.arrangesGifts)))
+     add(3, .footer("В «Моих подарках» можно поменять отправителя, подпись, дату и порядок, получить или подарить подарок позже. Отправка, улучшение и крафт — как обычно, в самом подарке."))
+ 
+     add(4, .header("ПРИЗРАК"))
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalExtras.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalExtras.swift
+index 64f5996..132b94a 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalExtras.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalExtras.swift
+@@ -15,6 +15,7 @@ public extension LocalVisuals {
+         case confirmsGifs
+         case confirmsVoice
+         case streamer
++        case arrangesGifts
+ 
+         public var title: String {
+             switch self {
+@@ -34,15 +35,17 @@ public extension LocalVisuals {
+                 return "Спрашивать перед голосовым"
+             case .streamer:
+                 return "Режим стримера"
++            case .arrangesGifts:
++                return "Менять местами любые подарки"
+             }
+         }
+ 
+-        /// iPhone gives apps no way to leave a recording of the screen.
++        /// The switches about chats. iPhone gives apps no way to leave a recording of the screen.
+         public static var available: [Extra] {
+             #if os(macOS)
+-            return self.allCases
++            return self.allCases.filter { $0 != .arrangesGifts }
+             #else
+-            return self.allCases.filter { $0 != .streamer }
++            return self.allCases.filter { $0 != .streamer && $0 != .arrangesGifts }
+             #endif
+         }
+     }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsOrder.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsOrder.swift
+index 2992ef9..67f4e96 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsOrder.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsOrder.swift
+@@ -32,8 +32,9 @@ extension LocalVisuals {
+         }
+     }
+ 
++    /// Only with the switch in the menu of the mod: Telegram lets the owner move the pinned gifts alone.
+     public func canArrangeGifts(peerId: PeerId, accountPeerId: PeerId) -> Bool {
+-        return peerId == accountPeerId && self.enabledState(accountPeerId) != nil
++        return peerId == accountPeerId && self.enabledState(accountPeerId)?.has(.arrangesGifts) == true
+     }
+ 
+     /// `references` is the new order of the gifts on the screen; the ones a filter hides keep their places.
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
+index 05556fe..cff3847 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
+@@ -938,14 +938,6 @@ extension PeerInfoScreenNode {
+                         })))
+                     }
+ 
+-                    let peerIdText = LocalVisuals.peerIdText(user.id)
+-                    items.append(.action(ContextMenuActionItem(text: "ID: \(peerIdText)", icon: { theme in
+-                        generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor)
+-                    }, action: { _, f in
+-                        f(.default)
+-                        UIPasteboard.general.string = peerIdText
+-                    })))
+-
+                     let finalItemsCount = items.count
+                     
+                     if finalItemsCount > itemsCount {
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileMenuAppearance.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileMenuAppearance.swift
+index 8a6082e..e1cfaa5 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileMenuAppearance.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/Actions/ProfileMenuAppearance.swift
+@@ -301,7 +301,7 @@ func profileMenuItemAppearance(_ item: ProfileMenuItem, strings: PresentationStr
+     case .addGiftsToCollection:
+         return ProfileMenuItemAppearance(text: strings.PeerInfo_Gifts_AddGifts, icon: bundleIcon("Peer Info/Gifts/AddGift"), dismissesWithoutContent: false)
+     case .reorderGifts:
+-        return ProfileMenuItemAppearance(text: LocalVisuals.arrangeTitle(languageCode: strings.baseLanguageCode), icon: contextIcon("ReorderItems"), dismissesWithoutContent: false)
++        return ProfileMenuItemAppearance(text: strings.PeerInfo_Gifts_Reorder, icon: contextIcon("ReorderItems"), dismissesWithoutContent: false)
+     case .deleteGiftCollection:
+         return ProfileMenuItemAppearance(text: strings.PeerInfo_Gifts_DeleteCollection, icon: contextIcon("Delete", destructive: true), dismissesWithoutContent: false)
+     case .shareGiftCollection:
+diff --git a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+index fa56614..dd72413 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/ProfileScreen/Sources/ProfileScreenComponent.swift
+@@ -3865,11 +3865,10 @@ final class ProfileScreenComponent: Component {
+                     return
+                 }
+             case .more:
+-                let peerIdEntries: [ProfileMenuEntry] = (self.component?.data?.peer).map { [.item(ProfileMenuItem(kind: .copyPeerId(LocalVisuals.peerIdText($0.id)), action: .copyPeerId(LocalVisuals.peerIdText($0.id))))] } ?? []
+                 if let channel = snapshot.channel {
+                     // A channel's More menu (slice 6b).
+                     if let menu = channel.menu {
+-                        self.presentButtonMenu(profileGroupMoreMenu(menu) + peerIdEntries, kind: kind, view: view, gesture: gesture, controller: controller)
++                        self.presentButtonMenu(profileGroupMoreMenu(menu), kind: kind, view: view, gesture: gesture, controller: controller)
+                     } else {
+                         gesture?.cancel()
+                     }
+@@ -3878,7 +3877,7 @@ final class ProfileScreenComponent: Component {
+                 if let group = snapshot.group {
+                     // A group's More menu (slice 5b).
+                     if let menu = group.menu {
+-                        self.presentButtonMenu(profileGroupMoreMenu(menu) + peerIdEntries, kind: kind, view: view, gesture: gesture, controller: controller)
++                        self.presentButtonMenu(profileGroupMoreMenu(menu), kind: kind, view: view, gesture: gesture, controller: controller)
+                         return
+                     }
+                     action = nil
+@@ -3888,7 +3887,7 @@ final class ProfileScreenComponent: Component {
+                         entries.append(.item(ProfileMenuItem(kind: .giveModMark, action: .giveModMark)))
+                         entries.append(.item(ProfileMenuItem(kind: .banInMod, isDestructive: true, action: .banInMod)))
+                     }
+-                    self.presentButtonMenu(entries + peerIdEntries, kind: kind, view: view, gesture: gesture, controller: controller)
++                    self.presentButtonMenu(entries, kind: kind, view: view, gesture: gesture, controller: controller)
+                     return
+                 }
+             case .stop:

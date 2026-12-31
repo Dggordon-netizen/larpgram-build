@@ -1,0 +1,73 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 5e04bf6..1a75944 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -216,7 +216,7 @@ private func localVisualsEntries(state: LocalVisuals.State, isConnected: Bool, s
+             add(7, .button(.connect, "Подключиться", false))
+             add(7, .button(.enterCode, "Ввести код с другого устройства", false))
+         } else {
+-            add(7, .toggle(.badge, "Наша галочка", state.showsBadge != false))
++            add(7, .toggle(.badge, "Наша галочка для других", state.showsBadge != false))
+             add(7, .button(.linkDevice, "Привязать мак или другой айфон", false))
+             if otherDevices > 0 {
+                 add(7, .value(.linkedDevices, "Привязано устройств", "\(otherDevices)"))
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 5458c1f..673c065 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -1142,19 +1142,9 @@ extension LocalVisuals {
+         }
+     }
+ 
+-    /// What a tap on the account's own mark says; nil for others' marks and without the visuals.
++    /// A tap on a mark says nothing, as in Telegram.
+     public func markText(peerId: PeerId, mark: Mark) -> String? {
+-        if mark == .mod {
+-            return LocalVisualsHub.shared.badge(peerId)?.text
+-        }
+-        let state = self.state(peerId: peerId)
+-        guard state.isEnabled else {
+-            return nil
+-        }
+-        if mark == .official {
+-            return state.isVerified ? LocalVisuals.officialText : nil
+-        }
+-        return state.verification.flatMap { LocalVisuals.accountVerification($0).description }
++        return nil
+     }
+ 
+     static let officialText = "Профиль официально подтверждён Telegram."
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
+index 95e2a28..ad123da 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsHub.swift
+@@ -114,26 +114,10 @@ public final class LocalVisualsHub {
+         return names
+     }
+ 
++    /// Nobody is marked here: names look as they do in Telegram. The list is still loaded, it tells by which username
++    /// the mod knows a person.
+     func badge(_ user: TelegramUser) -> Badge? {
+-        let badge = self.badges.with { badges -> Badge? in
+-            if badges.isEmpty {
+-                return nil
+-            }
+-            for name in LocalVisualsHub.names(user) {
+-                if let badge = badges[name] {
+-                    return badge
+-                }
+-            }
+-            return nil
+-        }
+-        if let badge, self.badge(user.id) != badge {
+-            let _ = self.shownBadges.modify { current in
+-                var current = current
+-                current[user.id.toInt64()] = badge
+-                return current
+-            }
+-        }
+-        return badge
++        return nil
+     }
+ 
+     func badge(_ peerId: PeerId) -> Badge? {

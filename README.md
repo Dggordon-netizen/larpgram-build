@@ -5,7 +5,7 @@
 Приложение собирается на серверах GitHub, на компьютер ничего ставить не нужно.
 
 - `larpgram.patch`: мод [Larpgram 1.7](https://github.com/vantus0945-ops/larpgram/releases/tag/v1.7), автор vantus0945-ops, без изменений.
-- `patches/`: правки поверх мода, накладываются по порядку имён.
+- `patches/`: правки поверх мода, с ними он выглядит как обычный Telegram. [Что изменено](patches/README.md).
 - `tools/build.py`: скачивает [исходники Telegram для iOS](https://github.com/TelegramMessenger/Telegram-iOS/tree/4334a025cfdfcbf10ed5d98d5f07914797e7c19f), накладывает правки, собирает и готовит файл для ESign.
 
 Подарки, звёзды и балансы в моде ненастоящие. Их видишь ты и те, у кого стоит мод. Продать или вывести их нельзя.
