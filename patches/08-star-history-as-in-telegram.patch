@@ -1,0 +1,243 @@
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index cad3720..fd15623 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -58,6 +58,8 @@ public final class LocalVisuals {
+         public var gift: StarGift?
+         public var address: String?
+         public var comment: String?
++        /// Of a gifted Premium. Optional: an entry saved before the field appeared has no such key.
++        var months: Int32?
+ 
+         public init(id: String, isTon: Bool, amount: Int64, date: Int32, kind: Kind, title: String?, peerId: Int64?, gift: StarGift?, address: String? = nil, comment: String? = nil) {
+             self.id = id
+@@ -504,7 +506,8 @@ public final class LocalVisuals {
+     public func loadPeers(account: Account) -> Signal<Void, NoError> {
+         return self.signal(peerId: account.peerId)
+         |> mapToSignal { state -> Signal<Void, NoError> in
+-            let ids = Set([account.peerId.toInt64()] + state.gifts.compactMap(\.fromPeerId) + state.operations.compactMap(\.peerId) + (state.scheduled ?? []).compactMap(\.toPeerId))
++            var ids = Set([account.peerId.toInt64()] + state.gifts.compactMap(\.fromPeerId) + state.operations.compactMap(\.peerId) + (state.scheduled ?? []).compactMap(\.toPeerId))
++            ids.formUnion(state.operations.compactMap(\.counterpartyId))
+             self.lock.lock()
+             let missing = ids.filter { self.peers[$0] == nil }
+             self.lock.unlock()
+@@ -604,22 +607,49 @@ extension LocalVisuals {
+         return result
+     }
+ 
+-    private func transactions(_ state: State, ton: Bool) -> [StarsContext.State.Transaction] {
++    static let reactionTitle = "Звёздная реакция"
++    static let offerTitle = "Предложение о покупке"
++    static let returnedOfferTitle = "Возврат предложения"
++
++    /// The same marks as the server puts, so that Telegram's own screens name everything themselves.
++    private func transactions(_ state: State, accountPeerId: PeerId, ton: Bool) -> [StarsContext.State.Transaction] {
+         return state.operations.filter { $0.isTon == ton }.map { item in
+             var flags: StarsContext.State.Transaction.Flags = []
+             switch item.kind {
+-            case .gift, .adjustment, .transfer, .premium, .stake, .unstake:
++            case .gift, .transfer, .premium, .stake, .unstake:
+                 break
++            case .adjustment:
++                if item.title == LocalVisuals.reactionTitle {
++                    flags.insert(.isReaction)
++                }
+             case .upgrade:
+                 flags.insert(.isStarGiftUpgrade)
+-            case .resale, .sale:
++            case .resale:
++                switch item.title {
++                case LocalVisuals.offerTitle:
++                    flags.insert(.isStarGiftOffer)
++                case LocalVisuals.returnedOfferTitle:
++                    flags.insert(.isStarGiftOffer)
++                    flags.insert(.isRefund)
++                default:
++                    flags.insert(.isStarGiftResale)
++                }
++            case .sale:
+                 flags.insert(.isStarGiftResale)
++                if item.peerId != nil {
++                    // Somebody known buys only through an offer.
++                    flags.insert(.isStarGiftOffer)
++                }
+             }
+             let peer: StarsContext.State.Transaction.Peer
+-            if let value = self.cachedPeer(item.peerId) {
++            if let value = self.cachedPeer(item.counterpartyId) ?? self.cachedPeer(item.peerId) {
++                peer = .peer(value)
++            } else if item.gift != nil, let value = self.cachedPeer(accountPeerId.toInt64()) {
++                // Bought or upgraded for oneself.
+                 peer = .peer(value)
+             } else {
+-                peer = ton ? .fragment : .appStore
++                // A top-up is never negative.
++                peer = ton || item.amount < 0 ? .fragment : .appStore
+             }
+             return StarsContext.State.Transaction(
+                 flags: flags,
+@@ -627,7 +657,7 @@ extension LocalVisuals {
+                 count: CurrencyAmount(amount: StarsAmount(value: item.amount, nanos: 0), currency: ton ? .ton : .stars),
+                 date: item.date,
+                 peer: peer,
+-                title: item.title,
++                title: flags.isEmpty ? item.title : nil,
+                 description: nil,
+                 photo: nil,
+                 transactionDate: nil,
+@@ -642,7 +672,7 @@ extension LocalVisuals {
+                 starrefPeerId: nil,
+                 starrefAmount: nil,
+                 paidMessageCount: nil,
+-                premiumGiftMonths: nil,
++                premiumGiftMonths: item.months,
+                 adsProceedsFromDate: nil,
+                 adsProceedsToDate: nil
+             )
+@@ -650,7 +680,7 @@ extension LocalVisuals {
+         .sorted(by: { $0.date > $1.date })
+     }
+ 
+-    func apply(_ value: StarsContext.State?, ton: Bool, state: State) -> StarsContext.State? {
++    func apply(_ value: StarsContext.State?, accountPeerId: PeerId, ton: Bool, state: State) -> StarsContext.State? {
+         guard state.isEnabled, let balance = ton ? state.ton : state.stars else {
+             return value
+         }
+@@ -659,17 +689,17 @@ extension LocalVisuals {
+             balance: StarsAmount(value: balance, nanos: 0),
+             subscriptions: value?.subscriptions ?? [],
+             canLoadMoreSubscriptions: value?.canLoadMoreSubscriptions ?? false,
+-            transactions: self.transactions(state, ton: ton),
++            transactions: self.transactions(state, accountPeerId: accountPeerId, ton: ton),
+             canLoadMoreTransactions: false,
+             isLoading: false
+         )
+     }
+ 
+-    func apply(_ value: StarsTransactionsContext.State, ton: Bool, mode: StarsTransactionsContext.Mode, state: State) -> StarsTransactionsContext.State {
++    func apply(_ value: StarsTransactionsContext.State, accountPeerId: PeerId, ton: Bool, mode: StarsTransactionsContext.Mode, state: State) -> StarsTransactionsContext.State {
+         guard state.isEnabled, (ton ? state.ton : state.stars) != nil else {
+             return value
+         }
+-        let transactions = self.transactions(state, ton: ton).filter { transaction in
++        let transactions = self.transactions(state, accountPeerId: accountPeerId, ton: ton).filter { transaction in
+             switch mode {
+             case .all:
+                 return true
+@@ -696,6 +726,28 @@ extension LocalVisuals {
+     }
+ }
+ 
++private extension LocalVisuals.Operation {
++    /// Whom Telegram names in the history: the seller of a gift bought second-hand, the giver of an upgraded one.
++    var counterpartyId: Int64? {
++        guard self.title == nil, case let .unique(gift) = self.gift else {
++            return nil
++        }
++        switch self.kind {
++        case .resale:
++            return gift.owner?.peerId?.toInt64()
++        case .upgrade:
++            for attribute in gift.attributes {
++                if case let .originalInfo(senderPeerId, _, _, _, _) = attribute {
++                    return senderPeerId?.toInt64()
++                }
++            }
++            return nil
++        default:
++            return nil
++        }
++    }
++}
++
+ // MARK: - Editing
+ 
+ extension LocalVisuals {
+@@ -1600,6 +1652,9 @@ extension LocalVisuals {
+             var success = false
+             self.update(peerId: peerId) { state in
+                 success = LocalVisuals.charge(&state, amount: CurrencyAmount(amount: StarsAmount(value: option.amount, nanos: 0), currency: .stars), kind: .premium, title: "Telegram Premium", peerId: toPeerId, gift: nil)
++                if success, let index = state.operations.indices.last, state.operations[index].kind == .premium {
++                    state.operations[index].months = option.months
++                }
+             }
+             guard success else {
+                 return .fail(.paymentFailed)
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+index ceed606..13089e6 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+@@ -317,7 +317,7 @@ extension LocalVisuals {
+             let expireDate = LocalVisuals.timestamp() + duration
+             var success = false
+             self.update(peerId: accountPeerId) { state in
+-                success = LocalVisuals.charge(&state, amount: amount, kind: .resale, title: "Предложение о покупке", peerId: peerId, gift: .unique(gift))
++                success = LocalVisuals.charge(&state, amount: amount, kind: .resale, title: LocalVisuals.offerTitle, peerId: peerId, gift: .unique(gift))
+                 if success {
+                     state.offers = (state.offers ?? []) + [Offer(peerId: peerId.toInt64(), gift: .unique(gift), isTon: amount.currency == .ton, amount: amount.amount.value, date: expireDate)]
+                 }
+@@ -343,7 +343,7 @@ extension LocalVisuals {
+             expired = (state.offers ?? []).filter { $0.date <= now }
+             state.offers?.removeAll(where: { $0.date <= now })
+             for item in expired {
+-                LocalVisuals.add(&state, amount: item.amount, isTon: item.isTon, kind: .resale, title: "Возврат предложения", peerId: item.peerId, gift: item.gift)
++                LocalVisuals.add(&state, amount: item.amount, isTon: item.isTon, kind: .resale, title: LocalVisuals.returnedOfferTitle, peerId: item.peerId, gift: item.gift)
+             }
+         }
+         let _ = postbox.transaction { transaction -> Void in
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsProfile.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsProfile.swift
+index c1b3b79..8139280 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsProfile.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsProfile.swift
+@@ -191,7 +191,7 @@ extension LocalVisuals {
+     func payReaction(peerId: PeerId, channelId: PeerId, count: Int32) -> Bool {
+         var success = false
+         self.update(peerId: peerId) { state in
+-            success = LocalVisuals.charge(&state, amount: CurrencyAmount(amount: StarsAmount(value: Int64(count), nanos: 0), currency: .stars), kind: .adjustment, title: "Звёздная реакция", peerId: channelId, gift: nil)
++            success = LocalVisuals.charge(&state, amount: CurrencyAmount(amount: StarsAmount(value: Int64(count), nanos: 0), currency: .stars), kind: .adjustment, title: LocalVisuals.reactionTitle, peerId: channelId, gift: nil)
+         }
+         return success
+     }
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
+index caaafcc..84aa45b 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/Stars.swift
+@@ -664,14 +664,15 @@ private final class StarsContextImpl {
+ 
+ private extension StarsContextImpl {
+     func visual(_ state: StarsContext.State?) -> StarsContext.State? {
+-        return LocalVisuals.shared.apply(state, ton: self.ton, state: LocalVisuals.shared.state(peerId: self.peerId))
++        return LocalVisuals.shared.apply(state, accountPeerId: self.peerId, ton: self.ton, state: LocalVisuals.shared.state(peerId: self.peerId))
+     }
+     
+     var visualState: Signal<StarsContext.State?, NoError> {
+         let ton = self.ton
++        let peerId = self.peerId
+         return combineLatest(queue: Queue.mainQueue(), self.state, LocalVisuals.shared.signal(peerId: self.peerId), LocalVisuals.shared.loadPeers(account: self.account))
+         |> map { state, visuals, _ in
+-            return LocalVisuals.shared.apply(state, ton: ton, state: visuals)
++            return LocalVisuals.shared.apply(state, accountPeerId: peerId, ton: ton, state: visuals)
+         }
+     }
+ }
+@@ -681,7 +682,7 @@ private extension StarsTransactionsContextImpl {
+         guard self.peerId == self.account.peerId else {
+             return state
+         }
+-        return LocalVisuals.shared.apply(state, ton: self.ton, mode: self.mode, state: LocalVisuals.shared.state(peerId: self.peerId))
++        return LocalVisuals.shared.apply(state, accountPeerId: self.peerId, ton: self.ton, mode: self.mode, state: LocalVisuals.shared.state(peerId: self.peerId))
+     }
+     
+     var visualState: Signal<StarsTransactionsContext.State, NoError> {
+@@ -690,9 +691,10 @@ private extension StarsTransactionsContextImpl {
+         }
+         let ton = self.ton
+         let mode = self.mode
++        let peerId = self.peerId
+         return combineLatest(queue: Queue.mainQueue(), self.state, LocalVisuals.shared.signal(peerId: self.peerId), LocalVisuals.shared.loadPeers(account: self.account))
+         |> map { state, visuals, _ in
+-            return LocalVisuals.shared.apply(state, ton: ton, mode: mode, state: visuals)
++            return LocalVisuals.shared.apply(state, accountPeerId: peerId, ton: ton, mode: mode, state: visuals)
+         }
+     }
+ }

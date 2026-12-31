@@ -87,7 +87,8 @@ def build(source, cache, number):
         'api_hash': '0' * 32,
         'team_id': '0000000000',
         'is_internal_build': 'false',
-        'is_appstore_build': 'false',
+        # Как у Telegram из App Store. С false видны вещи для разработчиков, а десять нажатий на «Чаты» роняют приложение.
+        'is_appstore_build': 'true',
         'appstore_id': '0',
         'app_specific_url_scheme': 'tg',
         'premium_iap_product_id': '',

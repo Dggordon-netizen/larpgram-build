@@ -1,0 +1,111 @@
+diff --git a/submodules/InAppPurchaseManager/Sources/InAppPurchaseManager.swift b/submodules/InAppPurchaseManager/Sources/InAppPurchaseManager.swift
+index 85bfffb..32f0336 100644
+--- a/submodules/InAppPurchaseManager/Sources/InAppPurchaseManager.swift
++++ b/submodules/InAppPurchaseManager/Sources/InAppPurchaseManager.swift
+@@ -84,10 +84,12 @@ private extension NSDecimalNumber {
+ private final class VisualStoreProduct: SKProduct, @unchecked Sendable {
+     private let identifier: String
+     private let value: NSDecimalNumber
++    private let locale: Locale
+     
+-    init(identifier: String, value: String) {
++    init(identifier: String, value: String, locale: String) {
+         self.identifier = identifier
+         self.value = NSDecimalNumber(string: value)
++        self.locale = Locale(identifier: locale)
+         super.init()
+     }
+     
+@@ -100,27 +102,55 @@ private final class VisualStoreProduct: SKProduct, @unchecked Sendable {
+     }
+     
+     override var priceLocale: Locale {
+-        return Locale(identifier: "en_US")
++        return self.locale
+     }
+     
+     override var subscriptionGroupIdentifier: String? {
+         return subscriptionProductIdentifiers.contains(self.identifier) ? "premium" : nil
+     }
+     
+-    static let all: [VisualStoreProduct] = productIdentifiers.compactMap { identifier in
+-        if let count = identifier.components(separatedBy: ".topup.x").last.flatMap({ Int($0) }) {
+-            // The App Store's own scale: 50 Stars for $0.99, 100 for $1.99.
+-            let cents = count == 15 ? 29 : count * 2 - 1
+-            return VisualStoreProduct(identifier: identifier, value: String(format: "%d.%02d", cents / 100, cents % 100))
+-        }
+-        let prices: [(String, Double)] = [("annual", 35.99), ("semiannual", 23.99), ("monthly", 4.99), ("twelveMonths", 35.99), ("sixMonths", 19.99), ("threeMonths", 13.99)]
+-        let components = identifier.components(separatedBy: ".")
+-        guard let price = prices.first(where: { components.contains($0.0) })?.1 else {
+-            return nil
++    private static let dollars = VisualStoreProduct.products(locale: "en_US", prices: [
++        ("annual", 35.99), ("semiannual", 23.99), ("monthly", 4.99), ("twelveMonths", 35.99), ("sixMonths", 19.99), ("threeMonths", 13.99)
++    ], stars: { count in
++        // The App Store's own scale: 50 Stars for $0.99, 100 for $1.99. Two packs cost a little more.
++        let exceptions = [15: 0.29, 250: 5.09, 2500: 50.9]
++        return exceptions[count] ?? Double(count * 2 - 1) / 100.0
++    })
++    
++    /// As in the Russian App Store in December 2026: 100 Stars for 209 rubles, 150 for 319, 250 for 529, 500 for 1060.
++    private static let rubles = VisualStoreProduct.products(locale: "ru_RU", prices: [
++        ("annual", 2390.0), ("semiannual", 1590.0), ("monthly", 329.0), ("twelveMonths", 2990.0), ("sixMonths", 1790.0), ("threeMonths", 1290.0)
++    ], stars: { count in
++        let price = (count * 212 / 100 + 5) / 10 * 10
++        return Double(price < 1000 ? price - 1 : price)
++    })
++    
++    private static func products(locale: String, prices: [(String, Double)], stars: (Int) -> Double) -> [VisualStoreProduct] {
++        return productIdentifiers.compactMap { identifier in
++            let price: Double
++            if let count = identifier.components(separatedBy: ".topup.x").last.flatMap({ Int($0) }) {
++                price = stars(count)
++            } else {
++                let components = identifier.components(separatedBy: ".")
++                guard let value = prices.first(where: { components.contains($0.0) })?.1 else {
++                    return nil
++                }
++                let quantity = identifier.components(separatedBy: ".code_x").last.flatMap({ Int($0) }) ?? 1
++                price = value * Double(quantity)
++            }
++            return VisualStoreProduct(identifier: identifier, value: String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), price), locale: locale)
+         }
+-        let quantity = identifier.components(separatedBy: ".code_x").last.flatMap({ Int($0) }) ?? 1
+-        return VisualStoreProduct(identifier: identifier, value: String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), price * Double(quantity)))
+     }
++    
++    /// The prices of the store the phone uses. StoreKit is asked away from the main thread: its answer can take a while.
++    static let all: Signal<[VisualStoreProduct], NoError> = Signal { subscriber in
++        let country = SKPaymentQueue.default().storefront?.countryCode ?? Locale.current.regionCode ?? ""
++        subscriber.putNext(country == "RUS" || country == "RU" ? VisualStoreProduct.rubles : VisualStoreProduct.dollars)
++        subscriber.putCompletion()
++        return EmptyDisposable
++    }
++    |> runOn(Queue.concurrentDefaultQueue())
++    |> deliverOnMainQueue
+ }
+ 
+ public final class InAppPurchaseManager: NSObject {
+@@ -372,9 +402,20 @@ public final class InAppPurchaseManager: NSObject {
+         guard case let .authorized(engine) = self.engine else {
+             return self.productsPromise.get()
+         }
+-        return combineLatest(self.productsPromise.get(), LocalVisuals.shared.signal(peerId: engine.account.peerId) |> map(\.isEnabled) |> distinctUntilChanged)
+-        |> map { products, isVisual in
+-            return isVisual ? VisualStoreProduct.all.map { Product(skProduct: $0) } : products
++        return LocalVisuals.shared.signal(peerId: engine.account.peerId)
++        |> map(\.isEnabled)
++        |> distinctUntilChanged
++        |> mapToSignal { [weak self] isVisual -> Signal<[Product], NoError> in
++            guard let self else {
++                return .complete()
++            }
++            guard isVisual else {
++                return self.productsPromise.get()
++            }
++            return VisualStoreProduct.all
++            |> map { products in
++                return products.map { Product(skProduct: $0) }
++            }
+         }
+     }
+     
