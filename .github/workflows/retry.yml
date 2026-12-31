@@ -6,25 +6,41 @@ on:
   workflow_run:
     workflows: [Сборка для айфона]
     types: [completed]
+  # Запасная проверка, если событие о падении не пришло.
+  schedule:
+    - cron: '8,38 * * * *'
+  workflow_dispatch:
 
 permissions:
   actions: write
 
+concurrency:
+  group: retry
+
 jobs:
   retry:
     name: Запустить ещё раз
-    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 45
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
-          RUN: ${{ github.event.workflow_run.id }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          steps=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs" --jq '[.jobs[].steps | length] | add // 0')
-          if [ "$steps" -eq 0 ]; then
-            sleep 60
-            gh run rerun "$RUN" --repo "$GITHUB_REPOSITORY"
-          else
+          last=$(gh run list --workflow build.yml --limit 1 --json databaseId,attempt,status,conclusion \
+            --jq '.[] | select(.status == "completed" and .conclusion == "failure") | "\(.databaseId) \(.attempt)"')
+          if [ -z "$last" ]; then
+            echo "Повтор не нужен: последняя сборка идёт, готова или остановлена."
+            exit 0
+          fi
+          read -r run attempt <<< "$last"
+          steps=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs" --jq '[.jobs[].steps | length] | add // 0')
+          if [ "$steps" -ne 0 ]; then
             echo "Сборка начиналась и упала сама, повтор не поможет."
+          elif [ "$attempt" -ge 45 ]; then
+            echo "Попытки кончились."
+          else
+            gh run rerun "$run"
+            echo "Попытка $((attempt + 1))."
           fi
