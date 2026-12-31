@@ -15,8 +15,6 @@ jobs:
     name: Собрать
     runs-on: xcode-27
     timeout-minutes: 355
-    env:
-      HAS_KEYS: ${{ secrets.TELEGRAM_API_ID != '' && secrets.TELEGRAM_API_HASH != '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -46,9 +44,6 @@ jobs:
           restore-keys: bazel-
 
       - name: Собрать
-        env:
-          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: python3 -u tools/build.py build --number "$((100 + GITHUB_RUN_NUMBER))"
 
       # И после неудачи тоже: следующая попытка продолжит с того же места.
@@ -59,18 +54,13 @@ jobs:
           path: ~/bazel-cache
           key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Подготовить файл для ESign
-        run: |
-          python3 -u tools/build.py pack
-          df -h /System/Volumes/Data | tail -1
-
-      # Черновик видит только владелец: внутри файла лежат его ключи Telegram.
-      - name: Положить файл в черновик релиза
-        if: env.HAS_KEYS == 'true'
+      # Ключей Telegram в этом файле нет, их вставляет tools/build.py pack на своём компьютере.
+      - name: Положить сборку в черновик релиза
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-$GITHUB_RUN_NUMBER" out/Larpgram-ESign.ipa \
+          df -h /System/Volumes/Data | tail -1
+          gh release create "build-$GITHUB_RUN_NUMBER" out/Larpgram-no-keys.ipa \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
             --title "Сборка $GITHUB_RUN_NUMBER" \
-            --notes "Файл для ESign. Не публикуй этот черновик: внутри твои ключи Telegram."
+            --notes "Заготовка без ключей Telegram. Файл для ESign из неё делает tools/build.py pack."

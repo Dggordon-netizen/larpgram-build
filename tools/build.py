@@ -1,10 +1,15 @@
 """Собирает Larpgram для айфона: исходники Telegram-iOS + мод + наши правки.
 
+На сервере GitHub:
   build.py prepare   скачать исходники и наложить правки
-  build.py build     собрать (нужны macOS и Xcode из versions.json)
-  build.py pack      сделать из сборки файл для ESign
+  build.py build     собрать приложение без ключей Telegram
+
+На своём Mac:
+  build.py keys      один раз ввести свои ключи Telegram, они останутся на этом Mac
+  build.py pack      скачать последнюю сборку, вставить ключи и сделать файл для ESign
 """
 import argparse
+import getpass
 import json
 import os
 import plistlib
@@ -18,7 +23,11 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = 'https://github.com/TelegramMessenger/Telegram-iOS.git'
 REVISION = '4334a025cfdfcbf10ed5d98d5f07914797e7c19f'
 BUNDLE_ID = 'org.larpgram.ios'
-OUTPUT = ROOT / 'out' / 'Larpgram-ESign.ipa'
+RAW_NAME = 'Larpgram-no-keys.ipa'
+READY_NAME = 'Larpgram-ESign.ipa'
+KEYS_FILE = Path.home() / '.config' / 'larpgram-build' / 'keys.json'
+API_ID = re.compile(r'[1-9][0-9]{3,9}')
+API_HASH = re.compile(r'[0-9a-f]{32}')
 
 # Без Apple-подписи и без расширений: файл всё равно подписывает ESign.
 BAZEL_FLAGS = '''
@@ -34,6 +43,12 @@ def run(*command, **kwargs):
 
 def output(*command, **kwargs):
     return run(*command, stdout=subprocess.PIPE, text=True, **kwargs).stdout.strip()
+
+
+def write_private(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as file:
+        json.dump(data, file)
 
 
 def apply(tree, patch):
@@ -63,86 +78,112 @@ def prepare(source, submodules):
         apply(source / 'build-system/bazel-rules/rules_apple', ROOT / 'tools' / 'unsigned.patch')
 
 
-def write_config(path):
-    api_id = os.environ.get('TELEGRAM_API_ID', '').strip()
-    api_hash = os.environ.get('TELEGRAM_API_HASH', '').strip()
-    if not api_id and not api_hash:
-        print('Ключей нет: пробная сборка, войти в аккаунт в ней нельзя.', flush=True)
-        api_id, api_hash = '1', '0' * 32
-    if not re.fullmatch(r'[1-9][0-9]{0,9}', api_id) or not re.fullmatch(r'[0-9A-Fa-f]{32}', api_hash):
-        raise SystemExit('Ключи Telegram записаны с ошибкой: api_id это число, api_hash это 32 символа.')
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as config:
-        json.dump({
-            'bundle_id': BUNDLE_ID,
-            'api_id': api_id,
-            'api_hash': api_hash,
-            'team_id': '0000000000',
-            'is_internal_build': 'false',
-            'is_appstore_build': 'false',
-            'appstore_id': '0',
-            'app_specific_url_scheme': 'tg',
-            'premium_iap_product_id': '',
-            'enable_siri': False,
-            'enable_icloud': False,
-        }, config)
-
-
 def build(source, cache, number):
     config = ROOT / 'config.json'
-    write_config(config)
-    try:
-        run(sys.executable, '-u', 'build-system/Make/Make.py', f'--cacheDir={cache}', 'build',
-            f'--configurationPath={config}', '--xcodeManagedCodesigning',
-            '--configuration=release_arm64', f'--buildNumber={number}', cwd=source)
-    finally:
-        config.unlink()
+    config.write_text(json.dumps({
+        'bundle_id': BUNDLE_ID,
+        # Заглушки: настоящие ключи вставляет pack, см. patches/01-keys-from-info-plist.patch.
+        'api_id': '1',
+        'api_hash': '0' * 32,
+        'team_id': '0000000000',
+        'is_internal_build': 'false',
+        'is_appstore_build': 'false',
+        'appstore_id': '0',
+        'app_specific_url_scheme': 'tg',
+        'premium_iap_product_id': '',
+        'enable_siri': False,
+        'enable_icloud': False,
+    }), encoding='utf-8')
+    run(sys.executable, '-u', 'build-system/Make/Make.py', f'--cacheDir={cache}', 'build',
+        f'--configurationPath={config}', '--xcodeManagedCodesigning',
+        '--configuration=release_arm64', f'--buildNumber={number}', cwd=source)
+    result = ROOT / 'out' / RAW_NAME
+    result.parent.mkdir(exist_ok=True)
+    shutil.copyfile(source / 'bazel-bin' / 'Telegram' / 'Telegram.ipa', result)
+    print(f'Собрано: {result.name}, {result.stat().st_size // 1048576} МБ')
 
 
-def pack(source):
+def ask(name, pattern, hint):
+    while True:
+        value = re.sub(r'\s', '', getpass.getpass(f'{name}: ')).lower()
+        if pattern.fullmatch(value):
+            print('  принято')
+            return value
+        print(f'  Не похоже на {name}: {hint} Попробуй ещё раз.')
+
+
+def keys():
+    print('Вставь ключи с my.telegram.org. Символы на экране не появятся, так и должно быть.')
+    api_id = ask('api_id', API_ID, 'там только цифры.')
+    api_hash = ask('api_hash', API_HASH, 'там 32 символа, цифры и буквы от a до f.')
+    write_private(KEYS_FILE, {'api_id': int(api_id), 'api_hash': api_hash})
+    print('Готово. Ключи сохранены только на этом Mac, окно можно закрыть.')
+
+
+def download():
+    latest = output('gh', 'release', 'list', '--limit', '1', '--json', 'tagName', '--jq', '.[0].tagName', cwd=ROOT)
+    if not latest:
+        raise SystemExit('Готовых сборок пока нет.')
+    print(f'Скачиваю {latest}', flush=True)
+    run('gh', 'release', 'download', latest, '--pattern', RAW_NAME, '--dir', ROOT / 'out', '--clobber', cwd=ROOT)
+    return ROOT / 'out' / RAW_NAME
+
+
+def pack(ipa):
+    if not KEYS_FILE.exists():
+        raise SystemExit('Сначала введи ключи: python3 tools/build.py keys')
+    secrets = json.loads(KEYS_FILE.read_text(encoding='utf-8'))
+    ipa = ipa or download()
+
     work = ROOT / 'out' / 'work'
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    run('ditto', '-x', '-k', source / 'bazel-bin' / 'Telegram' / 'Telegram.ipa', work)
+    run('ditto', '-x', '-k', ipa, work)
     app = work / 'Payload' / 'Telegram.app'
 
     info_path = app / 'Info.plist'
     info = plistlib.loads(info_path.read_bytes())
-    # Ссылки tg:// и ton:// остаются обычному Telegram.
-    info.pop('CFBundleURLTypes', None)
-    info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
-
     if info['CFBundleIdentifier'] != BUNDLE_ID:
         raise SystemExit(f'Не тот идентификатор: {info["CFBundleIdentifier"]}')
     if (app / 'PlugIns').exists() or (app / 'Watch').exists():
         raise SystemExit('В сборке остались расширения, ESign на них споткнётся.')
+    # Ссылки tg:// и ton:// остаются обычному Telegram.
+    info.pop('CFBundleURLTypes', None)
+    info['LarpgramApiId'] = secrets['api_id']
+    info['LarpgramApiHash'] = secrets['api_hash']
+    info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
 
-    for framework in sorted((app / 'Frameworks').glob('*.framework')):
-        run('codesign', '--force', '--sign', '-', '--timestamp=none', framework)
-    run('codesign', '--force', '--sign', '-', '--timestamp=none', app)
+    for target in [*sorted((app / 'Frameworks').glob('*.framework')), app]:
+        run('codesign', '--force', '--sign', '-', '--timestamp=none', target, stderr=subprocess.DEVNULL)
     run('codesign', '--verify', '--deep', '--strict', app)
 
-    OUTPUT.unlink(missing_ok=True)
-    run('zip', '-qry', OUTPUT, 'Payload', cwd=work)
+    result = ROOT / 'out' / READY_NAME
+    result.unlink(missing_ok=True)
+    run('zip', '-qry', result, 'Payload', cwd=work)
+    result.chmod(0o600)
     shutil.rmtree(work)
-    print(f'Готово: {OUTPUT} ({OUTPUT.stat().st_size // 1048576} МБ), '
+    print(f'Готово: {result} ({result.stat().st_size // 1048576} МБ), '
           f'версия {info["CFBundleShortVersionString"]} ({info["CFBundleVersion"]})')
+    print('Внутри твои ключи Telegram, поэтому файл никому не пересылай.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('step', choices=['prepare', 'build', 'pack'])
+    parser.add_argument('step', choices=['prepare', 'build', 'keys', 'pack'])
     parser.add_argument('--source', type=Path, default=ROOT / 'src')
     parser.add_argument('--cache', type=Path, default=Path.home() / 'bazel-cache')
     parser.add_argument('--number', type=int, default=100)
+    parser.add_argument('--ipa', type=Path, help='готовая сборка без ключей, по умолчанию последняя с GitHub')
     parser.add_argument('--no-submodules', action='store_true', help='только проверить, что правки ложатся')
     args = parser.parse_args()
-    source = args.source.resolve()
     if args.step == 'prepare':
-        prepare(source, not args.no_submodules)
+        prepare(args.source.resolve(), not args.no_submodules)
     elif args.step == 'build':
-        build(source, args.cache, args.number)
+        build(args.source.resolve(), args.cache, args.number)
+    elif args.step == 'keys':
+        keys()
     else:
-        pack(source)
+        pack(args.ipa)
 
 
 if __name__ == '__main__':

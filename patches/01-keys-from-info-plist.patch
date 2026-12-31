@@ -1,0 +1,16 @@
+diff --git a/submodules/BuildConfig/Sources/BuildConfig.m b/submodules/BuildConfig/Sources/BuildConfig.m
+index 0038369..9b0a62c 100644
+--- a/submodules/BuildConfig/Sources/BuildConfig.m
++++ b/submodules/BuildConfig/Sources/BuildConfig.m
+@@ -131,8 +131,9 @@ API_AVAILABLE(ios(10))
+ - (instancetype _Nonnull)initWithBaseAppBundleId:(NSString * _Nonnull)baseAppBundleId {
+     self = [super init];
+     if (self != nil) {
+-        _apiId = APP_CONFIG_API_ID;
+-        _apiHash = @(APP_CONFIG_API_HASH);
++        NSDictionary *info = [NSBundle mainBundle].infoDictionary;
++        _apiId = [(NSNumber *)info[@"LarpgramApiId"] intValue];
++        _apiHash = (NSString *)info[@"LarpgramApiHash"] ?: @"";
+         
+         _dataDict = [[NSMutableDictionary alloc] init];
+         
