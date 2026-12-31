@@ -1,0 +1,51 @@
+name: Достать файл из кэша
+
+# Если сборка прошла, а файл не выложился, он всё равно лежит в сохранённом кэше Bazel.
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: Ключ кэша, например bazel-52789179993-3
+        required: true
+      number:
+        description: Номер сборки
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  rescue:
+    name: Достать
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Освободить место
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h / | tail -1
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/bazel-cache
+          key: ${{ inputs.key }}
+          fail-on-cache-miss: true
+
+      - name: Найти файл
+        env:
+          NUMBER: ${{ inputs.number }}
+        run: python3 -u tools/rescue.py ~/bazel-cache "$NUMBER"
+
+      - name: Положить в черновик релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+        run: |
+          gh release create "build-$NUMBER" out/Larpgram-no-keys.ipa \
+            --repo "$GITHUB_REPOSITORY" --draft \
+            --title "Сборка $NUMBER" \
+            --notes "Заготовка без ключей Telegram. Файл для ESign из неё делает tools/build.py pack."

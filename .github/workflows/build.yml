@@ -55,12 +55,13 @@ jobs:
           key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Ключей Telegram в этом файле нет, их вставляет tools/build.py pack на своём компьютере.
+      # Без --target: с ним GitHub отвечает 403, если за время сборки в main поменялись файлы из .github/workflows.
       - name: Положить сборку в черновик релиза
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           df -h /System/Volumes/Data | tail -1
           gh release create "build-$GITHUB_RUN_NUMBER" out/Larpgram-no-keys.ipa \
-            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --repo "$GITHUB_REPOSITORY" --draft \
             --title "Сборка $GITHUB_RUN_NUMBER" \
-            --notes "Заготовка без ключей Telegram. Файл для ESign из неё делает tools/build.py pack."
+            --notes "Заготовка без ключей Telegram, коммит $GITHUB_SHA. Файл для ESign из неё делает tools/build.py pack."
