@@ -1,0 +1,72 @@
+name: Сборка для айфона
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Собрать
+    runs-on: xcode-27
+    timeout-minutes: 355
+    env:
+      HAS_KEYS: ${{ secrets.TELEGRAM_API_ID != '' && secrets.TELEGRAM_API_HASH != '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Выбрать Xcode и освободить место
+        run: |
+          df -h /System/Volumes/Data | tail -1
+          sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+          find /Applications -maxdepth 1 -name 'Xcode_*.app' ! -name 'Xcode_27.1*' -print0 | xargs -0 -I{} sudo rm -rf '{}'
+          xcodebuild -downloadComponent MetalToolchain
+          df -h /System/Volumes/Data | tail -1
+
+      - name: Скачать исходники и наложить правки
+        run: python3 -u tools/build.py prepare
+
+      - name: Достать прошлую сборку из кэша
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bazel-
+
+      - name: Собрать
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: python3 -u tools/build.py build --number "$((100 + GITHUB_RUN_NUMBER))"
+
+      # И после неудачи тоже: следующая попытка продолжит с того же места.
+      - name: Сохранить кэш
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/bazel-cache
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Подготовить файл для ESign
+        run: |
+          python3 -u tools/build.py pack
+          df -h /System/Volumes/Data | tail -1
+
+      # Черновик видит только владелец: внутри файла лежат его ключи Telegram.
+      - name: Положить файл в черновик релиза
+        if: env.HAS_KEYS == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" out/Larpgram-ESign.ipa \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Сборка $GITHUB_RUN_NUMBER" \
+            --notes "Файл для ESign. Не публикуй этот черновик: внутри твои ключи Telegram."

@@ -1,0 +1,5 @@
+src/
+out/
+config.json
+__pycache__/
+.DS_Store
