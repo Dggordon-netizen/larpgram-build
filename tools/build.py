@@ -5,7 +5,7 @@
   build.py build     собрать приложение без ключей Telegram
 
 На своём Mac:
-  build.py keys      один раз ввести свои ключи Telegram, они останутся на этом Mac
+  build.py keys      один раз скопировать свои ключи Telegram, они останутся на этом Mac
   build.py pack      скачать последнюю сборку, вставить ключи и сделать файл для ESign
 """
 import argparse
@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -113,12 +114,69 @@ def ask(name, pattern, hint):
         print(f'  Не похоже на {name}: {hint} Попробуй ещё раз.')
 
 
-def keys():
+def typed_keys():
     print('Вставь ключи с my.telegram.org. Символы на экране не появятся, так и должно быть.')
-    api_id = ask('api_id', API_ID, 'там только цифры.')
-    api_hash = ask('api_hash', API_HASH, 'там 32 символа, цифры и буквы от a до f.')
-    write_private(KEYS_FILE, {'api_id': int(api_id), 'api_hash': api_hash})
-    print('Готово. Ключи сохранены только на этом Mac, окно можно закрыть.')
+    return {
+        'api_id': ask('api_id', API_ID, 'там только цифры.'),
+        'api_hash': ask('api_hash', API_HASH, 'там 32 символа, цифры и буквы от a до f.'),
+    }
+
+
+def find_keys(text):
+    """Ключи в скопированном тексте: в нём вся страница сайта или один ключ."""
+    found = {}
+    match = re.search(rf'(?<![0-9A-Za-z]){API_HASH.pattern}(?![0-9A-Za-z])', text)
+    if match:
+        found['api_hash'] = match[0]
+        text = text.replace(match[0], ' ')
+    # Одинокое число короче шести цифр может оказаться кодом для входа.
+    match = (re.search(rf'api_id\D{{0,200}}?(?<![0-9A-Za-z])({API_ID.pattern})(?![0-9A-Za-z])', text)
+             or re.fullmatch(r'\s*([1-9][0-9]{5,9})\s*', text))
+    if match:
+        found['api_id'] = match[1]
+    return found
+
+
+def clipboard():
+    data = run('pbpaste', stdout=subprocess.PIPE, env={**os.environ, 'LANG': 'en_US.UTF-8'}).stdout
+    return data.decode('utf-8', 'replace')
+
+
+def copied_keys(hours=3):
+    print('Жду ключи со страницы https://my.telegram.org/apps')
+    print('Нажми там на скрытый api_hash, чтобы он открылся, потом Cmd+A и Cmd+C.')
+    print('Сюда ничего вставлять не надо. Остановить: Ctrl+C.', flush=True)
+    seen = clipboard()
+    found = find_keys(seen)
+    if len(found) < 2:
+        found = {}
+    deadline = time.monotonic() + hours * 3600
+    while len(found) < 2:
+        if time.monotonic() > deadline:
+            raise SystemExit('Ключей так и не было. Запусти команду ещё раз.')
+        time.sleep(0.7)
+        text = clipboard()
+        if text == seen:
+            continue
+        seen = text
+        new = find_keys(text)
+        found.update(new)
+        if new and len(found) < 2:
+            left = 'api_hash' if 'api_id' in found else 'api_id'
+            print(f'Есть {", ".join(found)}. Не хватает {left}: открой его на странице и скопируй ещё раз.', flush=True)
+    if clipboard() == seen:
+        run('pbcopy', input=b'')
+    return found
+
+
+def keys(typed):
+    try:
+        found = typed_keys() if typed else copied_keys()
+    except KeyboardInterrupt:
+        raise SystemExit('\nОстановлено, ключи не сохранены.')
+    write_private(KEYS_FILE, {'api_id': int(found['api_id']), 'api_hash': found['api_hash']})
+    print('Готово. Ключи сохранены только на этом Mac, буфер обмена очищен.' if not typed else
+          'Готово. Ключи сохранены только на этом Mac.')
 
 
 def download():
@@ -175,6 +233,7 @@ def main():
     parser.add_argument('--cache', type=Path, default=Path.home() / 'bazel-cache')
     parser.add_argument('--number', type=int, default=100)
     parser.add_argument('--ipa', type=Path, help='готовая сборка без ключей, по умолчанию последняя с GitHub')
+    parser.add_argument('--type', action='store_true', help='ввести ключи вручную, а не копировать со страницы')
     parser.add_argument('--no-submodules', action='store_true', help='только проверить, что правки ложатся')
     args = parser.parse_args()
     if args.step == 'prepare':
@@ -182,7 +241,7 @@ def main():
     elif args.step == 'build':
         build(args.source.resolve(), args.cache, args.number)
     elif args.step == 'keys':
-        keys()
+        keys(args.type)
     else:
         pack(args.ipa)
 
