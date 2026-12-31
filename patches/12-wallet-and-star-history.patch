@@ -1,0 +1,393 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 835eef37..61c8c7c2 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -769,7 +769,10 @@ private func localVisualsController(context: AccountContext, page: LocalVisualsP
+                         showInfo("Нужна сумма больше нуля.")
+                         return
+                     }
+-                    change { $0.amount = item.amount < 0 ? -abs(value) : abs(value) }
++                    change {
++                        $0.amount = item.amount < 0 ? -abs(value) : abs(value)
++                        $0.price = nil
++                    }
+                 })
+             }),
+             ("Дата: " + dateFormatter.string(from: Date(timeIntervalSince1970: Double(item.date))), false, { askDate("Когда", value: item.date, apply: { value in change { $0.date = value } }) }),
+@@ -948,8 +951,8 @@ private func localVisualsController(context: AccountContext, page: LocalVisualsP
+             }))
+             if unique.resellAmounts?.isEmpty == false {
+                 saleItems.append(button("Продано по выставленной цене", .accent, {
+-                    if LocalVisuals.shared.completeSale(peerId: peerId, reference: reference) {
+-                        showInfo("Продано. 80% цены пришло на баланс, как в Telegram.")
++                    if LocalVisuals.shared.completeSale(peerId: peerId, reference: reference, configuration: context.currentAppConfiguration.with { $0 }) {
++                        showInfo("Продано. Цена пришла на баланс без комиссии Telegram.")
+                     }
+                 }))
+             }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 8d206850..4af4798f 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -60,6 +60,10 @@ public final class LocalVisuals {
+         public var comment: String?
+         /// Of a gifted Premium. Optional: an entry saved before the field appeared has no such key.
+         var months: Int32?
++        /// What the buyer paid for a gift sold here; the amount is without the commission. Optional for the same reason.
++        public var price: Int64?
++        /// When an offer to buy runs out.
++        public var expires: Int32?
+ 
+         public init(id: String, isTon: Bool, amount: Int64, date: Int32, kind: Kind, title: String?, peerId: Int64?, gift: StarGift?, address: String? = nil, comment: String? = nil) {
+             self.id = id
+@@ -617,32 +621,26 @@ extension LocalVisuals {
+     private func transactions(_ state: State, accountPeerId: PeerId, ton: Bool) -> [StarsContext.State.Transaction] {
+         return state.operations.filter { $0.isTon == ton }.map { item in
+             var flags: StarsContext.State.Transaction.Flags = []
+-            switch item.kind {
+-            case .gift, .transfer, .premium, .stake, .unstake:
+-                break
+-            case .adjustment:
+-                if item.title == LocalVisuals.reactionTitle {
+-                    flags.insert(.isReaction)
+-                }
+-            case .upgrade:
+-                flags.insert(.isStarGiftUpgrade)
+-            case .resale:
+-                switch item.title {
+-                case LocalVisuals.offerTitle:
+-                    flags.insert(.isStarGiftOffer)
+-                case LocalVisuals.returnedOfferTitle:
+-                    flags.insert(.isStarGiftOffer)
+-                    flags.insert(.isRefund)
+-                default:
+-                    flags.insert(.isStarGiftResale)
+-                }
+-            case .sale:
++            switch item.deal {
++            case .purchase, .sale:
+                 flags.insert(.isStarGiftResale)
+-                if item.peerId != nil {
+-                    // Somebody known buys only through an offer.
+-                    flags.insert(.isStarGiftOffer)
++            case .offer:
++                flags.insert(.isStarGiftOffer)
++            case .returnedOffer:
++                flags.insert(.isStarGiftOffer)
++                flags.insert(.isRefund)
++            case .acceptedOffer:
++                flags.insert(.isStarGiftResale)
++                flags.insert(.isStarGiftOffer)
++            case nil:
++                if item.kind == .upgrade {
++                    flags.insert(.isStarGiftUpgrade)
++                } else if item.kind == .adjustment, item.title == LocalVisuals.reactionTitle {
++                    flags.insert(.isReaction)
+                 }
+             }
++            // The screen of a sale says what the buyer paid: what came in and the commission together.
++            let commission = item.price.flatMap { $0 > item.amount && item.amount > 0 ? $0 - item.amount : nil }
+             let peer: StarsContext.State.Transaction.Peer
+             if let value = self.cachedPeer(item.counterpartyId) ?? self.cachedPeer(item.peerId) {
+                 peer = .peer(value)
+@@ -670,15 +668,16 @@ extension LocalVisuals {
+                 subscriptionPeriod: nil,
+                 starGift: item.gift,
+                 floodskipNumber: nil,
+-                starrefCommissionPermille: nil,
+-                starrefPeerId: nil,
+-                starrefAmount: nil,
++                starrefCommissionPermille: commission.map { Int32(Double($0) * 1000.0 / Double($0 + item.amount)) },
++                starrefPeerId: commission == nil ? nil : accountPeerId,
++                starrefAmount: commission.map { StarsAmount(value: $0, nanos: 0) },
+                 paidMessageCount: nil,
+                 premiumGiftMonths: item.months,
+                 adsProceedsFromDate: nil,
+                 adsProceedsToDate: nil
+             )
+         }
++        .reversed()
+         .sorted(by: { $0.date > $1.date })
+     }
+ 
+@@ -755,6 +754,42 @@ extension LocalVisuals {
+     }
+ }
+ 
++public extension LocalVisuals.Operation {
++    enum Deal {
++        case purchase
++        case sale
++        /// The price is held until the owner answers.
++        case offer
++        case returnedOffer
++        /// Somebody known bought a gift through an offer.
++        case acceptedOffer
++    }
++
++    /// What was done with the gift; nil when it was not bought or sold.
++    var deal: Deal? {
++        switch self.kind {
++        case .resale:
++            switch self.title {
++            case LocalVisuals.offerTitle:
++                return .offer
++            case LocalVisuals.returnedOfferTitle:
++                return .returnedOffer
++            default:
++                return .purchase
++            }
++        case .sale:
++            return self.peerId == nil ? .sale : .acceptedOffer
++        default:
++            return nil
++        }
++    }
++
++    /// Telegram's own ids are different; the ones made here are not shown.
++    static func isLocal(id: String) -> Bool {
++        return ["local-", "visual-", "hub-"].contains(where: { id.hasPrefix($0) })
++    }
++}
++
+ private extension LocalVisuals.Operation {
+     /// Whom Telegram names in the history: the seller of a gift bought second-hand, the giver of an upgraded one.
+     var counterpartyId: Int64? {
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+index abb74c66..92a3371e 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+@@ -42,13 +42,15 @@ extension LocalVisuals {
+         return "local-\(UInt64.random(in: 1 ... UInt64.max))"
+     }
+ 
+-    static func add(_ state: inout State, amount: Int64, isTon: Bool, kind: Operation.Kind, title: String?, peerId: Int64?, gift: StarGift?) {
++    static func add(_ state: inout State, amount: Int64, isTon: Bool, kind: Operation.Kind, title: String?, peerId: Int64?, gift: StarGift?, price: Int64? = nil) {
+         if isTon {
+             state.ton = (state.ton ?? 0) + amount
+         } else {
+             state.stars = (state.stars ?? 0) + amount
+         }
+-        state.operations.append(Operation(id: self.randomOperationId(), isTon: isTon, amount: amount, date: self.timestamp(), kind: kind, title: title, peerId: peerId, gift: gift))
++        var operation = Operation(id: self.randomOperationId(), isTon: isTon, amount: amount, date: self.timestamp(), kind: kind, title: title, peerId: peerId, gift: gift)
++        operation.price = price
++        state.operations.append(operation)
+     }
+ }
+ 
+@@ -219,9 +221,11 @@ extension LocalVisuals {
+ // MARK: - Selling
+ 
+ extension LocalVisuals {
+-    /// What the seller gets: Telegram keeps the rest.
+-    private static func proceeds(_ price: Int64) -> Int64 {
+-        return price / 10 * 8 + price % 10 * 8 / 10
++    /// What the seller gets: Telegram keeps the rest. The share is the one that the screen of the price promises.
++    static func proceeds(_ price: CurrencyAmount, configuration: AppConfiguration) -> Int64 {
++        let key = price.currency == .ton ? "ton_stargift_resale_commission_permille" : "stars_stargift_resale_commission_permille"
++        let permille = min(1000, max(0, (configuration.data?[key] as? Double).map { Int64($0) } ?? 800))
++        return price.amount.value / 1000 * permille + price.amount.value % 1000 * permille / 1000
+     }
+ 
+     func setResalePrice(peerId: PeerId, reference: StarGiftReference, price: CurrencyAmount?) {
+@@ -235,14 +239,14 @@ extension LocalVisuals {
+     }
+ 
+     /// Somebody bought a listed gift. False when it is not listed.
+-    public func completeSale(peerId: PeerId, reference: StarGiftReference) -> Bool {
++    public func completeSale(peerId: PeerId, reference: StarGiftReference, configuration: AppConfiguration) -> Bool {
+         var success = false
+         self.update(peerId: peerId) { state in
+             guard let index = state.gifts.firstIndex(where: { $0.gift.reference == reference }), case let .unique(gift) = state.gifts[index].gift.gift, let price = gift.resellAmounts?.first, price.amount.value > 0 else {
+                 return
+             }
+             state.gifts.remove(at: index)
+-            LocalVisuals.add(&state, amount: LocalVisuals.proceeds(price.amount.value), isTon: price.currency == .ton, kind: .sale, title: nil, peerId: nil, gift: .unique(gift))
++            LocalVisuals.add(&state, amount: LocalVisuals.proceeds(price, configuration: configuration), isTon: price.currency == .ton, kind: .sale, title: nil, peerId: nil, gift: .unique(gift), price: price.amount.value)
+             success = true
+         }
+         return success
+@@ -268,6 +272,7 @@ extension LocalVisuals {
+                 return false
+             }
+             if accept {
++                let configuration = currentAppConfiguration(transaction: transaction)
+                 var sold = false
+                 self.update(peerId: accountPeerId) { state in
+                     guard let index = state.gifts.firstIndex(where: { item in
+@@ -280,7 +285,7 @@ extension LocalVisuals {
+                     }
+                     let sent = LocalVisuals.sentGifts(state, accountPeerId: accountPeerId.toInt64())
+                     state.gifts.remove(at: index)
+-                    LocalVisuals.add(&state, amount: LocalVisuals.proceeds(amount.amount.value), isTon: amount.currency == .ton, kind: .sale, title: nil, peerId: messageId.peerId.toInt64(), gift: gift)
++                    LocalVisuals.add(&state, amount: LocalVisuals.proceeds(amount, configuration: configuration), isTon: amount.currency == .ton, kind: .sale, title: nil, peerId: messageId.peerId.toInt64(), gift: gift, price: amount.amount.value)
+                     // The buyer is known and has it in the profile from now on.
+                     LocalVisuals.addSentGift(&state, previous: sent, gift: gift, toPeerId: messageId.peerId, accountPeerId: accountPeerId, text: nil, entities: nil, hideName: false, date: LocalVisuals.timestamp())
+                     sold = true
+@@ -322,6 +327,7 @@ extension LocalVisuals {
+             self.update(peerId: accountPeerId) { state in
+                 success = LocalVisuals.charge(&state, amount: amount, kind: .resale, title: LocalVisuals.offerTitle, peerId: peerId, gift: .unique(gift))
+                 if success {
++                    state.operations[state.operations.count - 1].expires = expireDate
+                     state.offers = (state.offers ?? []) + [Offer(peerId: peerId.toInt64(), gift: .unique(gift), isTon: amount.currency == .ton, amount: amount.amount.value, date: expireDate)]
+                 }
+             }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+index d3191ff8..496549b7 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+@@ -145,16 +145,15 @@ extension LocalVisuals {
+             guard isNew || needsMessage() else {
+                 return .single(true)
+             }
+-            let address = LocalVisuals.walletAddress
+             self.update(peerId: peerId) { state in
+                 let (balance, overflow) = (state.ton ?? 0).addingReportingOverflow(grams.amount)
+                 guard isNew, !overflow else {
+                     return
+                 }
+                 state.ton = balance
+-                state.operations.append(Operation(id: id, isTon: true, amount: grams.amount, date: date, kind: .transfer, title: nil, peerId: senderId.toInt64(), gift: nil, address: address, comment: grams.comment))
++                state.operations.append(Operation(id: id, isTon: true, amount: grams.amount, date: date, kind: .transfer, title: nil, peerId: senderId.toInt64(), gift: nil, comment: grams.comment))
+             }
+-            return self.storeReceived(account: account, event: id, from: senderId, date: date, action: .gramTransfer(amount: grams.amount, peerAddress: address, transactionId: id, comment: grams.comment, commentEncrypted: false, onrampProviderName: nil))
++            return self.storeReceived(account: account, event: id, from: senderId, date: date, action: .gramTransfer(amount: grams.amount, peerAddress: "", transactionId: id, comment: grams.comment, commentEncrypted: false, onrampProviderName: nil))
+             |> map { true }
+         }
+         guard let shared = event.gift else {
+diff --git a/submodules/TelegramUI/Components/Stars/StarsTransactionScreen/Sources/StarsTransactionScreen.swift b/submodules/TelegramUI/Components/Stars/StarsTransactionScreen/Sources/StarsTransactionScreen.swift
+index cbdb8a2c..2bc1505e 100644
+--- a/submodules/TelegramUI/Components/Stars/StarsTransactionScreen/Sources/StarsTransactionScreen.swift
++++ b/submodules/TelegramUI/Components/Stars/StarsTransactionScreen/Sources/StarsTransactionScreen.swift
+@@ -1310,7 +1310,7 @@ private final class StarsTransactionSheetContent: CombinedComponent {
+                 }
+             }
+ 
+-            if let transactionId {
++            if let transactionId, !LocalVisuals.Operation.isLocal(id: transactionId) {
+                 tableItems.append(.init(
+                     id: "transaction",
+                     title: strings.Stars_Transaction_Id,
+diff --git a/submodules/WalletContext/Sources/WalletVisuals.swift b/submodules/WalletContext/Sources/WalletVisuals.swift
+index 1766dd8a..e63bb3e9 100644
+--- a/submodules/WalletContext/Sources/WalletVisuals.swift
++++ b/submodules/WalletContext/Sources/WalletVisuals.swift
+@@ -59,38 +59,9 @@ extension WalletContext {
+         } else {
+             phase = .wallet(WalletInfo(address: WalletContext.visualAddress, publicKey: "visual", backupEnabled: true, canSign: true))
+         }
+-        let transactions = visuals.operations.filter(\.isTon).sorted(by: { $0.date > $1.date }).map { item -> Transaction in
+-            let peer: Transaction.Peer
+-            let stakingAction: WalletStakingAction?
+-            switch item.kind {
+-            case .stake:
+-                stakingAction = .deposit
+-            case .unstake:
+-                stakingAction = .withdraw
+-            default:
+-                stakingAction = nil
+-            }
+-            if stakingAction != nil {
+-                peer = .address(visuals.cardAddress ?? WalletContext.visualAddress, domain: nil)
+-            } else if let value = LocalVisuals.shared.cachedPeer(item.peerId) {
+-                peer = .user(value, address: item.address ?? "", domain: nil)
+-            } else if let address = item.address {
+-                peer = .address(address, domain: nil)
+-            } else {
+-                peer = .onramp(address: "", domain: nil, providerName: "Fragment")
+-            }
+-            return Transaction(
+-                id: item.id,
+-                presentationId: "pending:\(item.id)",
+-                logicalTime: "\(item.date)",
+-                timestamp: item.date,
+-                direction: item.amount >= 0 ? .incoming : .outgoing,
+-                amount: abs(item.amount),
+-                fee: 0,
+-                peer: peer,
+-                comment: item.comment,
+-                stakingAction: stakingAction
+-            )
++        // The latest one is on top, also among those of the same second.
++        let transactions = visuals.operations.filter(\.isTon).reversed().sorted(by: { $0.date > $1.date }).map { item in
++            return WalletContext.visualTransaction(item, peer: LocalVisuals.shared.cachedPeer(item.peerId))
+         }
+         var collectibles: [Collectible] = []
+         for item in visuals.gifts {
+@@ -113,6 +84,76 @@ extension WalletContext {
+         )
+     }
+ 
++    /// Telegram pays the network for a transfer from 0.1 Gram on.
++    private static let visualFreeTransfer: Int64 = 100_000_000
++    /// Nanotons, what a transfer usually costs: shown for a smaller one and in the explanation of a free one.
++    private static let visualNetworkFee: Int64 = 2_800_000
++
++    /// The same marks as the server puts, so that the wallet's own screens name everything themselves.
++    static func visualTransaction(_ item: LocalVisuals.Operation, peer person: EnginePeer?) -> Transaction {
++        // The stand-in for an address is not shown: it is nobody's.
++        let address = item.address == self.visualAddress ? nil : item.address
++        var peer: Transaction.Peer
++        if let person {
++            peer = .user(person, address: address ?? "", domain: nil)
++        } else if let address {
++            peer = .address(address, domain: nil)
++        } else {
++            peer = .unsupported
++        }
++        var collectible: Transaction.CollectibleTransfer?
++        var giftAction: WalletOnchainGiftAction?
++        var stakingAction: WalletStakingAction?
++        if case let .unique(gift) = item.gift {
++            collectible = Transaction.CollectibleTransfer(collectible: self.visualCollectible(gift))
++            let offer = WalletOnchainGiftAction.Offer(offerAddress: item.id, counterpartyAddress: nil)
++            switch item.deal {
++            case .purchase, .sale:
++                // Goes through Telegram, nobody else is named.
++                peer = .unsupported
++                giftAction = .buy
++            case .offer:
++                giftAction = .offerCreate(offer, price: -item.amount, amount: -item.amount, serviceFee: 0, expiresAt: item.expires)
++            case .returnedOffer:
++                giftAction = .offerExpire(offer, price: item.amount, refundAmount: item.amount)
++            case .acceptedOffer:
++                let price = item.price ?? item.amount
++                giftAction = .offerAccept(offer, isBuyer: false, price: price, serviceFee: price - item.amount)
++            case nil:
++                break
++            }
++        }
++        switch item.kind {
++        case .stake:
++            stakingAction = .deposit
++            peer = .unsupported
++        case .unstake:
++            stakingAction = .withdraw
++            peer = .unsupported
++        case .adjustment where item.amount > 0:
++            peer = .onramp(address: "", domain: nil, providerName: "Fragment")
++        default:
++            break
++        }
++        let isSending = giftAction == nil && stakingAction == nil && item.amount < 0
++        return Transaction(
++            id: item.id,
++            presentationId: "pending:\(item.id)",
++            logicalTime: "\(item.date)",
++            timestamp: item.date,
++            direction: item.amount >= 0 ? .incoming : .outgoing,
++            // Negative for spending, as from the server: the sign in the list comes from it.
++            amount: item.amount,
++            fee: isSending ? self.visualNetworkFee : 0,
++            gasless: isSending && item.amount <= -self.visualFreeTransfer,
++            peer: peer,
++            comment: item.comment,
++            collectible: collectible,
++            onchainGiftAction: giftAction,
++            stakingAction: stakingAction
++        )
++    }
++
+     private static func visualCollectible(_ gift: StarGift.UniqueGift) -> Collectible {
+         let nft = WalletNftItem(
+             collectionAddress: nil, address: "\(self.visualIdPrefix)\(gift.slug)", ownerAddress: self.visualAddress, index: "\(gift.number)",

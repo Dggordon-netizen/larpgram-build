@@ -1,0 +1,157 @@
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index acdbd92..e667d3a 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -724,6 +724,33 @@ extension LocalVisuals {
+         }
+         return nil
+     }
++
++    /// A gift given away opens by its link with the new owner.
++    func givenUniqueGift(accountPeerId: PeerId, slug: String) -> StarGift.UniqueGift? {
++        guard let state = self.enabledState(accountPeerId) else {
++            return nil
++        }
++        for item in LocalVisuals.sentGifts(state, accountPeerId: accountPeerId.toInt64()).reversed() {
++            if case let .unique(gift) = item.gift.gift.gift, gift.slug == slug {
++                return gift
++            }
++        }
++        return nil
++    }
++
++    /// Collectibles bought here: the server still shows them where they were on sale.
++    func takenSlugs(accountPeerId: PeerId) -> Set<String> {
++        guard let state = self.enabledState(accountPeerId) else {
++            return Set()
++        }
++        var result = Set<String>()
++        for item in state.gifts + LocalVisuals.sentGifts(state, accountPeerId: accountPeerId.toInt64()).map(\.gift) {
++            if case let .unique(gift) = item.gift.gift {
++                result.insert(gift.slug)
++            }
++        }
++        return result
++    }
+ }
+ 
+ private extension LocalVisuals.Operation {
+@@ -1710,10 +1737,18 @@ extension LocalVisuals {
+         }
+     }
+ 
+-    /// True when the gift left the profile.
++    /// True when the gift left the profile. The answer comes a moment later, as it does from the server: the screen
++    /// where a gift for somebody is chosen says which chat to open only after it has asked for the transfer.
+     func transfer(account: Account, reference: StarGiftReference, toPeerId: PeerId, price: Int64 = 25) -> Signal<Bool, NoError> {
++        return deferred {
++            return .single(self.give(account: account, reference: reference, toPeerId: toPeerId, price: price))
++        }
++        |> delay(0.2, queue: Queue.mainQueue())
++    }
++
++    private func give(account: Account, reference: StarGiftReference, toPeerId: PeerId, price: Int64) -> Bool {
+         guard LocalVisuals.isLocal(reference) else {
+-            return .single(false)
++            return false
+         }
+         var moved: StarGift?
+         self.update(peerId: account.peerId) { state in
+@@ -1730,14 +1765,14 @@ extension LocalVisuals {
+             moved = gift
+         }
+         guard var gift = moved else {
+-            return .single(false)
++            return false
+         }
+         if case let .unique(unique) = gift {
+             gift = .unique(unique.withLocalOwner(toPeerId))
+         }
+         LocalVisualsHub.shared.share(account: account, to: toPeerId, gift: gift, text: nil, hidden: false, transferred: true)
+         self.addGiftMessage(account: account, peerId: toPeerId, action: self.giftAction(gift, text: nil, entities: nil, hideName: false, isTransferred: true))
+-        return .single(true)
++        return true
+     }
+ 
+     /// The screens open the chat once the gift is paid for and only then ask it to play the next gift with confetti:
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsCard.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsCard.swift
+index 53a4dae..3be73cc 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsCard.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsCard.swift
+@@ -32,7 +32,7 @@ extension LocalVisuals {
+             default:
+                 break
+             }
+-            return .starGiftUnique(gift: item.gift, isUpgrade: isUpgrade, isTransferred: false, savedToProfile: item.savedToProfile, canExportDate: nil, transferStars: item.transferStars, isRefunded: false, isPrepaidUpgrade: false, peerId: peerId, senderId: nil, savedId: id, resaleAmount: price, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: price != nil, fromOffer: false, canCraftAt: item.canCraftAt, isCrafted: false, text: item.text, entities: item.entities, nameHidden: item.nameHidden)
++            return .starGiftUnique(gift: item.gift, isUpgrade: isUpgrade, isTransferred: false, savedToProfile: item.savedToProfile, canExportDate: item.date, transferStars: item.transferStars, isRefunded: false, isPrepaidUpgrade: false, peerId: peerId, senderId: nil, savedId: id, resaleAmount: price, canTransferDate: nil, canResaleDate: nil, dropOriginalDetailsStars: nil, assigned: price != nil, fromOffer: false, canCraftAt: item.canCraftAt, isCrafted: false, text: item.text, entities: item.entities, nameHidden: item.nameHidden)
+         }
+     }
+ 
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+index e916b57..b633992 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+@@ -264,7 +264,27 @@ extension LocalVisuals {
+         return result
+     }
+ 
++    /// A gift bought here from somebody's profile is not there any more.
++    private func withoutTaken(_ value: ProfileGiftsContext.State, accountPeerId: PeerId) -> ProfileGiftsContext.State {
++        let slugs = self.takenSlugs(accountPeerId: accountPeerId)
++        func isTaken(_ item: ProfileGiftsContext.State.StarGift) -> Bool {
++            guard case let .unique(gift) = item.gift else {
++                return false
++            }
++            return slugs.contains(gift.slug)
++        }
++        guard !slugs.isEmpty, value.gifts.contains(where: isTaken) || value.filteredGifts.contains(where: isTaken) else {
++            return value
++        }
++        var result = value
++        result.gifts.removeAll(where: isTaken)
++        result.filteredGifts.removeAll(where: isTaken)
++        result.count = value.count.map { max(0, $0 - Int32(value.gifts.count - result.gifts.count)) }
++        return result
++    }
++
+     func applyShared(_ value: ProfileGiftsContext.State, peerId: PeerId, accountPeerId: PeerId, isCollection: Bool) -> ProfileGiftsContext.State {
++        let value = self.withoutTaken(value, accountPeerId: accountPeerId)
+         let gifts = isCollection ? [] : self.addedGifts(peerId, accountPeerId: accountPeerId)
+         let order = isCollection ? nil : LocalVisualsHub.shared.profile(peerId)?.order
+         guard !gifts.isEmpty || order != nil else {
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+index 3f442a1..98abbd7 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+@@ -4329,7 +4329,7 @@ func _internal_cachedUniqueStarGift(account: Account, slug: String) -> Signal<St
+ }
+ 
+ func _internal_getUniqueStarGift(account: Account, slug: String) -> Signal<StarGift.UniqueGift, GetUniqueStarGiftError> {
+-    if let gift = LocalVisuals.shared.localUniqueGift(peerId: account.peerId, slug: slug) {
++    if let gift = LocalVisuals.shared.localUniqueGift(peerId: account.peerId, slug: slug) ?? LocalVisuals.shared.givenUniqueGift(accountPeerId: account.peerId, slug: slug) {
+         return .single(gift)
+     }
+     return _internal_loadUniqueStarGift(accountPeerId: account.peerId, postbox: account.postbox, network: account.network, slug: slug)
+@@ -4783,8 +4783,12 @@ func _internal_toggleStarGiftsNotifications(account: Account, peerId: EnginePeer
+ 
+ func _internal_updateStarGiftResalePrice(account: Account, reference: StarGiftReference, price: CurrencyAmount?) -> Signal<Never, UpdateStarGiftPriceError> {
+     if LocalVisuals.isLocal(reference) {
+-        LocalVisuals.shared.setResalePrice(peerId: account.peerId, reference: reference, price: price)
+-        return .complete()
++        // Later than the call, as from the server: the window with the price closes before the gift is said to be on sale.
++        return deferred { () -> Signal<Never, UpdateStarGiftPriceError> in
++            LocalVisuals.shared.setResalePrice(peerId: account.peerId, reference: reference, price: price)
++            return .complete()
++        }
++        |> delay(0.2, queue: Queue.mainQueue())
+     }
+     return account.postbox.transaction { transaction in
+         return reference.apiStarGiftReference(transaction: transaction)
+@@ -5038,6 +5042,7 @@ private final class ResaleGiftsContextImpl {
+                 guard let self else {
+                     return 
+                 }
++                self.removedSlugs.formUnion(LocalVisuals.shared.takenSlugs(accountPeerId: self.account.peerId))
+                 var gifts = gifts
+                 if !self.removedSlugs.isEmpty {
+                     gifts.removeAll(where: { gift in

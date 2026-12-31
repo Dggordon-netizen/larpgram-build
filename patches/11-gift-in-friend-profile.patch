@@ -1,0 +1,112 @@
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index e667d3a2..8d206850 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -508,6 +508,8 @@ public final class LocalVisuals {
+         |> mapToSignal { state -> Signal<Void, NoError> in
+             var ids = Set([account.peerId.toInt64()] + state.gifts.compactMap(\.fromPeerId) + state.operations.compactMap(\.peerId) + (state.scheduled ?? []).compactMap(\.toPeerId))
+             ids.formUnion(state.operations.compactMap(\.counterpartyId))
++            // Another account of this device can be the one who gave a gift seen in somebody's profile.
++            ids.formUnion(self.sentGifts.with { Array($0.keys) })
+             self.lock.lock()
+             let missing = ids.filter { self.peers[$0] == nil }
+             self.lock.unlock()
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+index bd0562ea..abb74c66 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+@@ -278,8 +278,11 @@ extension LocalVisuals {
+                     }) else {
+                         return
+                     }
++                    let sent = LocalVisuals.sentGifts(state, accountPeerId: accountPeerId.toInt64())
+                     state.gifts.remove(at: index)
+                     LocalVisuals.add(&state, amount: LocalVisuals.proceeds(amount.amount.value), isTon: amount.currency == .ton, kind: .sale, title: nil, peerId: messageId.peerId.toInt64(), gift: gift)
++                    // The buyer is known and has it in the profile from now on.
++                    LocalVisuals.addSentGift(&state, previous: sent, gift: gift, toPeerId: messageId.peerId, accountPeerId: accountPeerId, text: nil, entities: nil, hideName: false, date: LocalVisuals.timestamp())
+                     sold = true
+                 }
+                 guard sold else {
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsRealGifts.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsRealGifts.swift
+index a2eb2957..1111014e 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsRealGifts.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsRealGifts.swift
+@@ -102,6 +102,20 @@ extension LocalVisuals {
+         return gift
+     }
+ 
++    /// Puts the gifts kept here among the real ones by date, as the server would; their own order stays.
++    static func byDate(_ gifts: [ProfileGiftsContext.State.StarGift], adding local: [ProfileGiftsContext.State.StarGift]) -> [ProfileGiftsContext.State.StarGift] {
++        var result: [ProfileGiftsContext.State.StarGift] = []
++        var rest = local[...]
++        for gift in gifts {
++            while let next = rest.first, next.date >= gift.date {
++                result.append(next)
++                rest.removeFirst()
++            }
++            result.append(gift)
++        }
++        return result + rest
++    }
++
+     func apply(_ value: ProfileGiftsContext.State, state: State) -> ProfileGiftsContext.State {
+         guard state.isEnabled, !state.gifts.isEmpty || state.collections?.isEmpty == false || LocalVisuals.changesRealGifts(state) else {
+             return value
+@@ -152,7 +166,8 @@ extension LocalVisuals {
+                     return lhs.element.date == rhs.element.date ? lhs.offset < rhs.offset : lhs.element.date > rhs.element.date
+                 }).map(\.element)
+             }
+-            rest = local.filter { !$0.pinnedToTop } + rest
++            let added = local.filter { !$0.pinnedToTop }
++            rest = value.sorting == .date && order == nil ? LocalVisuals.byDate(rest, adding: added) : added + rest
+             guard let order else {
+                 return top + rest
+             }
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsSentGifts.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsSentGifts.swift
+index 076d34df..cde72321 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsSentGifts.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsSentGifts.swift
+@@ -95,6 +95,15 @@ extension LocalVisuals {
+         })
+         return sent.reversed() + shared
+     }
++
++    /// What an account of this device sees: given from any of the accounts here, as long as its own visuals are on.
++    func addedGifts(_ peerId: PeerId, viewedFrom accountPeerId: PeerId) -> [Gift] {
++        return self.addedGifts(peerId, accountPeerId: self.enabledState(accountPeerId) == nil ? accountPeerId : nil)
++    }
++
++    public func addedGiftsCount(peerId: PeerId, accountPeerId: PeerId) -> Int32 {
++        return Int32(self.addedGifts(peerId, viewedFrom: accountPeerId).count)
++    }
+ }
+ 
+ // MARK: - Grams
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+index b6339929..d3191ff8 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsShared.swift
+@@ -285,7 +285,7 @@ extension LocalVisuals {
+ 
+     func applyShared(_ value: ProfileGiftsContext.State, peerId: PeerId, accountPeerId: PeerId, isCollection: Bool) -> ProfileGiftsContext.State {
+         let value = self.withoutTaken(value, accountPeerId: accountPeerId)
+-        let gifts = isCollection ? [] : self.addedGifts(peerId, accountPeerId: accountPeerId)
++        let gifts = isCollection ? [] : self.addedGifts(peerId, viewedFrom: accountPeerId)
+         let order = isCollection ? nil : LocalVisualsHub.shared.profile(peerId)?.order
+         guard !gifts.isEmpty || order != nil else {
+             return value
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+index efc56830..59efc2a1 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoData/Sources/PeerInfoData.swift
+@@ -1654,7 +1654,9 @@ public func peerInfoScreenData(
+                     }
+                     
+                     if availablePanes != nil, profileGiftsContext != nil, let cachedData = peerView.cachedData as? CachedUserData, peerView.peerId != context.account.peerId {
+-                        if let starGiftsCount = cachedData.starGiftsCount, starGiftsCount > 0 {
++                        // Somebody without real gifts has the tab as soon as they are given one here.
++                        let starGiftsCount = (cachedData.starGiftsCount ?? 0) + LocalVisuals.shared.addedGiftsCount(peerId: peerId, accountPeerId: context.account.peerId)
++                        if starGiftsCount > 0 {
+                             availablePanes?.insert(.gifts, at: hasStories ? 1 : 0)
+                         }
+                     }

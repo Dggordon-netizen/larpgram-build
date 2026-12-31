@@ -1,0 +1,134 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index abfb0442..4d434d11 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -503,6 +503,8 @@ private enum LocalVisualsPage {
+     case copy(EnginePeer)
+ }
+ 
++private var localVisualsWelcomeWasShown = false
++
+ public func localVisualsController(context: AccountContext) -> ViewController {
+     return localVisualsController(context: context, page: .main)
+ }
+@@ -1468,6 +1470,15 @@ private func localVisualsController(context: AccountContext, page: LocalVisualsP
+     }
+ 
+     let controller = ItemListController(context: context, state: signal)
++    if case .main = page {
++        controller.didAppear = { _ in
++            // Once for each launch: the menu has a button for it too.
++            if !localVisualsWelcomeWasShown {
++                localVisualsWelcomeWasShown = true
++                presentLocalVisualsWelcome(context: context)
++            }
++        }
++    }
+     presentImpl = { [weak controller] value in
+         controller?.present(value, in: .window(.root))
+     }
+diff --git a/submodules/PremiumUI/Sources/PremiumIntroScreen.swift b/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
+index 36a4ee1e..20449079 100644
+--- a/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
++++ b/submodules/PremiumUI/Sources/PremiumIntroScreen.swift
+@@ -3160,7 +3160,13 @@ private final class PremiumIntroScreenComponent: CombinedComponent {
+                 |> map { peer -> Bool in
+                     return peer?.isPremium ?? false
+                 }
+-                promoConfiguration = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.PremiumPromo())
++                promoConfiguration = context.engine.data.subscribe(
++                    TelegramEngine.EngineData.Item.Configuration.PremiumPromo(),
++                    TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
++                )
++                |> map { configuration, peer -> PremiumPromoConfiguration in
++                    return LocalVisuals.shared.premiumPromo(configuration, peer: peer)
++                }
+             case .sharedContext:
+                 isPremium = .single(false)
+                 promoConfiguration = .single(PremiumPromoConfiguration.defaultValue)
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 0f78c170..7cb9fa5f 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -476,6 +476,18 @@ public final class LocalVisuals {
+         return self.flags.with { $0[peerId.toInt64()]?.isVerified ?? false }
+     }
+ 
++    /// The server words what is under the screen of Premium for the real subscription. Without one it is about buying it,
++    /// which a subscriber never sees.
++    public func premiumPromo(_ configuration: PremiumPromoConfiguration, peer: EnginePeer?) -> PremiumPromoConfiguration {
++        guard case let .user(user) = peer, !user.flags.contains(.isPremium), self.isPremium(user.id) else {
++            return configuration
++        }
++        var configuration = configuration
++        configuration.status = ""
++        configuration.statusEntities = []
++        return configuration
++    }
++
+     func emojiStatus(_ peerId: PeerId, current: PeerEmojiStatus?) -> PeerEmojiStatus? {
+         guard let flags = self.flags.with({ $0[peerId.toInt64()] }) else {
+             return current
+@@ -1053,9 +1065,6 @@ extension LocalVisuals {
+         }
+         if let verification = state.verification {
+             result = result.withUpdatedVerification(LocalVisuals.accountVerification(verification))
+-        } else if state.isVerified {
+-            // No icon: the tick next to the name is Telegram's own.
+-            result = result.withUpdatedVerification(PeerVerification(botId: peerId, iconFileId: 0, description: LocalVisuals.officialText, descriptionEntities: []))
+         }
+         result = self.decorateProfile(result, state: state)
+         if let balance = state.ton {
+@@ -1284,8 +1293,6 @@ extension LocalVisuals {
+     public func markText(peerId: PeerId, mark: Mark) -> String? {
+         return nil
+     }
+-
+-    static let officialText = "Профиль официально подтверждён Telegram."
+ }
+ 
+ // MARK: - Wallet
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index ea848a0d..7dcf0dc0 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -444,20 +444,6 @@ func infoItems(
+             }
+         }
+         
+-        if isMyProfile, let verification = (data.cachedData as? CachedUserData)?.verification {
+-            var attributedPrefix: NSMutableAttributedString?
+-            if verification.iconFileId != 0 {
+-                let prefix = NSMutableAttributedString(string: "  ")
+-                prefix.addAttribute(ChatTextInputAttributes.customEmoji, value: ChatTextInputTextCustomEmojiAttribute(interactivelySelectedFromPackId: nil, fileId: verification.iconFileId, file: nil), range: NSMakeRange(0, 1))
+-                attributedPrefix = prefix
+-            }
+-            items[currentPeerInfoSection]!.append(PeerInfoScreenCommentItem(id: ItemVerification, text: verification.description, entities: peerVerificationDescriptionEntities(verification), attributedPrefix: attributedPrefix, useAccentLinkColor: false, linkAction: { action in
+-                if case let .tap(url) = action, let navigationController = interaction.getController()?.navigationController as? NavigationController {
+-                    context.sharedContext.openExternalUrl(context: context, urlContext: .generic, url: url, forceExternal: false, presentationData: presentationData, navigationController: navigationController, dismissInput: {})
+-                }
+-            }))
+-        }
+-        
+         if !isMyProfile {
+             if !data.isContact, user.botInfo == nil {
+                 items[currentPeerInfoSection]!.append(PeerInfoScreenActionItem(id: ItemAddToContacts, text: presentationData.strings.PeerInfo_AddToContacts, action: {
+diff --git a/submodules/TelegramUI/Sources/ApplicationContext.swift b/submodules/TelegramUI/Sources/ApplicationContext.swift
+index 910e3224..050f4a8d 100644
+--- a/submodules/TelegramUI/Sources/ApplicationContext.swift
++++ b/submodules/TelegramUI/Sources/ApplicationContext.swift
+@@ -860,14 +860,6 @@ final class AuthorizedApplicationContext {
+             self.rootController.pushViewController(controller)
+         })
+ 
+-        // Once at launch; the menu of the mod has it too.
+-        Queue.mainQueue().after(2.0) { [weak self] in
+-            guard let self else {
+-                return
+-            }
+-            presentLocalVisualsWelcome(context: self.context)
+-        }
+-
+         // The root controller was built with the first value.
+         var isInitial = true
+         self.localTabsDisposable = (LocalVisuals.shared.signal(peerId: context.account.peerId)

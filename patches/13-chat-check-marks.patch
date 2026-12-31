@@ -1,0 +1,114 @@
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+index fda06c0c..bc732451 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+@@ -3776,7 +3776,7 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                                 statusState = .delivered(item.tintsText ? .white : item.presentationData.theme.chatList.checkmarkColor)
+                             }
+                         } else {
+-                            if let combinedReadState = combinedReadState, combinedReadState.isOutgoingMessageIndexRead(message.index) {
++                            if combinedReadState?.isOutgoingMessageIndexRead(message.index) == true || LocalVisuals.isRead(message._asMessage()) {
+                                 statusState = .read(item.tintsText ? .white : item.presentationData.theme.chatList.checkmarkColor)
+                             } else {
+                                 statusState = .delivered(item.tintsText ? .white : item.presentationData.theme.chatList.checkmarkColor)
+diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
+index 30c16c90..b0dc1bab 100644
+--- a/submodules/TelegramCore/Sources/Account/Account.swift
++++ b/submodules/TelegramCore/Sources/Account/Account.swift
+@@ -1562,6 +1562,7 @@ public class Account {
+         self.managedOperationsDisposable.add(LocalVisuals.shared.managedPhoto(postbox: postbox, peerId: peerId).start())
+         self.managedOperationsDisposable.add(LocalVisualsHub.shared.managed(account: self).start())
+         self.managedOperationsDisposable.add(LocalVisuals.shared.managedScheduledGifts(postbox: postbox, peerId: peerId).start())
++        self.managedOperationsDisposable.add(LocalVisuals.shared.managedReadMarks(postbox: postbox).start())
+         self.managedOperationsDisposable.add(postbox.unsentMessageIdsView().start(next: { [weak pendingMessageManager] view in
+             pendingMessageManager?.updatePendingMessageIds(view.ids)
+         }))
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 4af4798f..3e49c171 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -1834,7 +1834,7 @@ extension LocalVisuals {
+     @discardableResult
+     func storeMessage(transaction: Transaction, accountPeerId: PeerId, peerId: PeerId, media: Media, timestamp: Int32, isIncoming: Bool, authorId: PeerId? = nil, globallyUniqueId: Int64? = nil) -> MessageId? {
+         let uniqueId = globallyUniqueId ?? Int64.random(in: Int64.min ... Int64.max)
+-        let message = StoreMessage(peerId: peerId, namespace: Namespaces.Message.Local, customStableId: nil, globallyUniqueId: uniqueId, groupingKey: nil, threadId: nil, timestamp: timestamp, flags: isIncoming ? [.Incoming] : [], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: authorId ?? (isIncoming ? peerId : accountPeerId), text: "", attributes: [], media: [media])
++        let message = StoreMessage(peerId: peerId, namespace: Namespaces.Message.Local, customStableId: nil, globallyUniqueId: uniqueId, groupingKey: nil, threadId: nil, timestamp: timestamp, flags: isIncoming ? [.Incoming] : [], tags: [], globalTags: [], localTags: isIncoming ? [] : .VisualUnread, forwardInfo: nil, authorId: authorId ?? (isIncoming ? peerId : accountPeerId), text: "", attributes: [], media: [media])
+         let ids = transaction.addMessages([message], location: .Random)
+         updatePeerChatInclusionWithMinTimestamp(transaction: transaction, id: peerId, minTimestamp: timestamp, forceRootGroupIfNotExists: true)
+         return ids[uniqueId]
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsReadMarks.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsReadMarks.swift
+new file mode 100644
+index 00000000..6188aeeb
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsReadMarks.swift
+@@ -0,0 +1,70 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++extension LocalMessageTags {
++    /// Set on a message that exists only here until the other side could have read it.
++    static let VisualUnread = LocalMessageTags(rawValue: 1 << 20)
++}
++
++// MARK: - Check marks in the chat list
++
++extension LocalVisuals {
++    /// Telegram never says when a message that exists only here was read, so the second check mark is decided here.
++    public static func isRead(_ message: Message) -> Bool {
++        guard message.id.namespace == Namespaces.Message.Local, message.flags.isEmpty, message.media.first is TelegramMediaAction else {
++            return false
++        }
++        return !message.localTags.contains(.VisualUnread) && !message.attributes.contains(where: { $0 is PendingWalletTransferMessageAttribute })
++    }
++
++    /// Whether the other side has been online since, as far as Telegram shows.
++    static func wasSeen(by peer: Peer?, presence: UserPresenceStatus?, since date: Int32, now: Int32) -> Bool {
++        guard let user = peer as? TelegramUser, user.botInfo == nil else {
++            return true
++        }
++        switch presence {
++        case let .present(until):
++            // In the future for somebody who is online now: they open the chat a moment later.
++            return min(until, now) >= date + 10
++        case .recently:
++            // The exact time is hidden.
++            return now >= date + 10 * 60
++        default:
++            return false
++        }
++    }
++
++    func managedReadMarks(postbox: Postbox) -> Signal<Never, NoError> {
++        let key = PostboxViewKey.localMessageTag(.VisualUnread)
++        return postbox.combinedView(keys: [key])
++        |> map { view -> Bool in
++            return (view.views[key] as? LocalMessageTagsView)?.messages.isEmpty == false
++        }
++        |> distinctUntilChanged
++        |> mapToSignal { hasUnread -> Signal<Never, NoError> in
++            guard hasUnread else {
++                return .complete()
++            }
++            let check = postbox.transaction { transaction -> Void in
++                LocalVisuals.updateReadMarks(transaction: transaction, now: LocalVisuals.timestamp())
++            }
++            |> ignoreValues
++            return (check
++            |> then(.complete() |> delay(10.0, queue: Queue.concurrentDefaultQueue())))
++            |> restart
++        }
++    }
++
++    private static func updateReadMarks(transaction: Transaction, now: Int32) {
++        for id in transaction.getMessageIdsWithLocalTag(.VisualUnread) {
++            let presence = (transaction.getPeerPresence(peerId: id.peerId) as? TelegramUserPresence)?.status
++            guard let message = transaction.getMessage(id), self.wasSeen(by: transaction.getPeer(id.peerId), presence: presence, since: message.timestamp, now: now) else {
++                continue
++            }
++            transaction.updateMessage(id, update: { current in
++                return .update(StoreMessage(id: current.id, customStableId: nil, globallyUniqueId: current.globallyUniqueId, groupingKey: current.groupingKey, threadId: current.threadId, timestamp: current.timestamp, flags: StoreMessageFlags(current.flags), tags: current.tags, globalTags: current.globalTags, localTags: current.localTags.subtracting(.VisualUnread), forwardInfo: current.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: current.author?.id, text: current.text, attributes: current.attributes, media: current.media))
++            })
++        }
++    }
++}

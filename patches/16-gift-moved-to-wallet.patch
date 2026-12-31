@@ -1,0 +1,485 @@
+diff --git a/submodules/ChatListUI/Sources/LocalVisualsController.swift b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+index 4d434d11..5305ed8c 100644
+--- a/submodules/ChatListUI/Sources/LocalVisualsController.swift
++++ b/submodules/ChatListUI/Sources/LocalVisualsController.swift
+@@ -403,6 +403,9 @@ private func marksEntries(_ marks: LocalVisualsMarks) -> [LocalVisualsEntry] {
+ }
+ 
+ private func operationText(_ item: LocalVisuals.Operation) -> String {
++    if item.amount == 0 && item.gift != nil {
++        return "NFT"
++    }
+     let value = item.isTon ? gramsText(item.amount) : "\(item.amount)"
+     return (item.amount > 0 ? "+" : "") + value + (item.isTon ? " GRAM" : " ⭐️")
+ }
+@@ -434,6 +437,10 @@ private func operationTitle(_ item: LocalVisuals.Operation) -> String {
+         return "Улучшение в подарок"
+     case .details:
+         return "Удаление подписи"
++    case .toWallet:
++        return "Перенос в кошелёк"
++    case .fromWallet:
++        return "Перенос в профиль"
+     }
+ }
+ 
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+index 7cb9fa5f..1407bc02 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisuals.swift
+@@ -16,6 +16,8 @@ public final class LocalVisuals {
+         var priceDate: Int32?
+         /// The history remembers it too, until it is cleared.
+         var sale: Sale?
++        /// Moved to the wallet; nil before it was ever moved.
++        var isInWallet: Bool?
+ 
+         public init(gift: ProfileGiftsContext.State.StarGift, fromPeerId: Int64?) {
+             self.gift = gift
+@@ -38,6 +40,9 @@ public final class LocalVisuals {
+             case prepaidUpgrade = 9
+             /// The signature of an upgraded gift was removed.
+             case details = 10
++            /// A collectible moved from the profile to the wallet, and back.
++            case toWallet = 11
++            case fromWallet = 12
+ 
+             private enum CodingKeys: String, CodingKey {
+                 case value
+@@ -582,7 +587,7 @@ extension LocalVisuals {
+                 collectionIds[reference, default: []].append(collection.id)
+             }
+         }
+-        return state.gifts.map { item in
++        return state.gifts.filter { LocalVisuals.isOnProfile($0, state: state) }.map { item in
+             var gift = item.gift.withLocalSender(self.cachedPeer(item.fromPeerId))
+             if case .unique = gift.gift {
+                 gift = gift.withLocalDate(gift.date, canExportDate: gift.date)
+@@ -644,7 +649,8 @@ extension LocalVisuals {
+ 
+     /// The same marks as the server puts, so that Telegram's own screens name everything themselves.
+     private func transactions(_ state: State, accountPeerId: PeerId, ton: Bool) -> [StarsContext.State.Transaction] {
+-        return state.operations.filter { $0.isTon == ton }.map { item in
++        // A gift that came to the wallet or left it brings no Grams: only the wallet lists it.
++        return state.operations.filter { $0.isTon == ton && $0.amount != 0 }.map { item in
+             var flags: StarsContext.State.Transaction.Flags = []
+             switch item.deal {
+             case .purchase, .sale:
+@@ -1060,8 +1066,9 @@ extension LocalVisuals {
+             return self.decorateShared(userData, peerId: peerId)
+         }
+         var result = userData
+-        if !state.gifts.isEmpty {
+-            result = result.withUpdatedStarGiftsCount((userData.starGiftsCount ?? 0) + Int32(state.gifts.count))
++        let giftsCount = state.gifts.filter { LocalVisuals.isOnProfile($0, state: state) }.count
++        if giftsCount != 0 {
++            result = result.withUpdatedStarGiftsCount((userData.starGiftsCount ?? 0) + Int32(giftsCount))
+         }
+         if let verification = state.verification {
+             result = result.withUpdatedVerification(LocalVisuals.accountVerification(verification))
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+index 92a3371e..faf88c15 100644
+--- a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsMarket.swift
+@@ -362,23 +362,6 @@ extension LocalVisuals {
+             }
+         }.startStandalone()
+     }
+-
+-    /// Sends a collectible from the visual wallet; without a recipient here it just leaves.
+-    public func sendCollectible(account: Account, slug: String, toPeerId: PeerId?) -> Signal<Bool, NoError> {
+-        guard let item = self.state(peerId: account.peerId).gifts.first(where: { item in
+-            if case let .unique(gift) = item.gift.gift {
+-                return gift.slug == slug
+-            }
+-            return false
+-        }), let reference = item.gift.reference else {
+-            return .single(false)
+-        }
+-        if let toPeerId {
+-            return self.transfer(account: account, reference: reference, toPeerId: toPeerId, price: 0)
+-        }
+-        self.modifyGift(peerId: account.peerId, reference: reference, { _ in nil })
+-        return .single(true)
+-    }
+ }
+ 
+ // MARK: - Chat themes of local gifts
+diff --git a/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWalletGifts.swift b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWalletGifts.swift
+new file mode 100644
+index 00000000..1ac58ac2
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/LocalVisuals/LocalVisualsWalletGifts.swift
+@@ -0,0 +1,136 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++// MARK: - Collectibles of the wallet
++
++extension LocalVisuals {
++    /// Telegram lists in the wallet only what was moved there. Before that was kept, any gift could be put on the card.
++    public static func isInWallet(_ item: Gift, isOnCard: Bool) -> Bool {
++        return item.isInWallet ?? isOnCard
++    }
++
++    /// A gift moved to the wallet leaves the profile unless it was asked to stay. Without the visual wallet it has
++    /// nowhere else to be.
++    static func isOnProfile(_ item: Gift, state: State) -> Bool {
++        return item.isInWallet != true || item.gift.savedToProfile || state.ton == nil
++    }
++
++    private static func index(_ slug: String, in state: State) -> Int? {
++        return state.gifts.firstIndex(where: { item in
++            guard self.isLocal(item.gift.reference), case let .unique(gift) = item.gift.gift else {
++                return false
++            }
++            return gift.slug == slug
++        })
++    }
++
++    /// The history of the wallet names a gift that came or left, without Grams.
++    private static func record(_ state: inout State, kind: Operation.Kind, gift: StarGift, toPeerId: PeerId? = nil, address: String? = nil) {
++        self.add(&state, amount: 0, isTon: true, kind: kind, title: nil, peerId: toPeerId?.toInt64(), gift: gift)
++        state.operations[state.operations.count - 1].address = address
++    }
++
++    private static func show(_ gift: ProfileGiftsContext.State.StarGift, _ isShown: Bool) -> ProfileGiftsContext.State.StarGift {
++        let gift = gift.withSavedToProfile(isShown)
++        return isShown ? gift : gift.withPinnedToTop(false)
++    }
++
++    func moveToWallet(peerId: PeerId, reference: StarGiftReference, keepOnProfile: Bool) {
++        self.update(peerId: peerId) { state in
++            guard let index = state.gifts.firstIndex(where: { $0.gift.reference == reference }) else {
++                return
++            }
++            let gift = LocalVisuals.show(state.gifts[index].gift, keepOnProfile)
++            state.gifts[index].gift = gift
++            guard state.ton != nil, state.gifts[index].isInWallet != true else {
++                return
++            }
++            state.gifts[index].isInWallet = true
++            LocalVisuals.record(&state, kind: .toWallet, gift: gift.gift)
++        }
++    }
++
++    /// From the wallet back to the profile. False when it is not there.
++    public func moveToProfile(peerId: PeerId, slug: String) -> Bool {
++        guard self.enabledState(peerId) != nil else {
++            return false
++        }
++        var success = false
++        self.update(peerId: peerId) { state in
++            guard let index = LocalVisuals.index(slug, in: state) else {
++                return
++            }
++            state.gifts[index].isInWallet = false
++            let gift = state.gifts[index].gift
++            if !gift.savedToProfile {
++                // It is new to the profile, so it is listed with the latest ones.
++                var item = state.gifts.remove(at: index)
++                item.gift = LocalVisuals.show(gift, true).withLocalDate(LocalVisuals.timestamp())
++                state.gifts.insert(item, at: 0)
++            }
++            LocalVisuals.record(&state, kind: .fromWallet, gift: gift.gift)
++            success = true
++        }
++        return success
++    }
++
++    /// "Also show in My Gifts" of the wallet. False when the gift is not a visual one.
++    func showWalletGift(peerId: PeerId, slug: String, isShown: Bool) -> Bool {
++        guard self.enabledState(peerId) != nil else {
++            return false
++        }
++        var success = false
++        self.update(peerId: peerId) { state in
++            guard let index = LocalVisuals.index(slug, in: state) else {
++                return
++            }
++            state.gifts[index].isInWallet = true
++            state.gifts[index].gift = LocalVisuals.show(state.gifts[index].gift, isShown)
++            success = true
++        }
++        return success
++    }
++
++    /// Whether the profile has the gift too; nil when it is not a visual one.
++    public func isWalletGiftShown(peerId: PeerId, slug: String) -> Bool? {
++        guard let state = self.enabledState(peerId), let index = LocalVisuals.index(slug, in: state) else {
++            return nil
++        }
++        return state.gifts[index].gift.savedToProfile
++    }
++
++    /// Puts a gift of the wallet on sale for Grams or changes its price; nil takes it off sale.
++    public func setWalletPrice(peerId: PeerId, slug: String, grams: Int64?) {
++        guard let state = self.enabledState(peerId), let index = LocalVisuals.index(slug, in: state), let reference = state.gifts[index].gift.reference else {
++            return
++        }
++        self.setResalePrice(peerId: peerId, reference: reference, price: grams.map { CurrencyAmount(amount: StarsAmount(value: $0, nanos: 0), currency: .ton) })
++    }
++
++    /// Sends a collectible from the visual wallet; without a recipient here it just leaves.
++    public func sendCollectible(account: Account, slug: String, toPeerId: PeerId?, address: String) -> Signal<Bool, NoError> {
++        let peerId = account.peerId
++        let state = self.state(peerId: peerId)
++        guard let index = LocalVisuals.index(slug, in: state), let reference = state.gifts[index].gift.reference else {
++            return .single(false)
++        }
++        let gift = state.gifts[index].gift.gift
++        let record: () -> Void = {
++            self.update(peerId: peerId) { state in
++                LocalVisuals.record(&state, kind: .transfer, gift: gift, toPeerId: toPeerId, address: address)
++            }
++        }
++        if let toPeerId {
++            return self.transfer(account: account, reference: reference, toPeerId: toPeerId, price: 0)
++            |> beforeNext { success in
++                if success {
++                    record()
++                }
++            }
++        }
++        self.modifyGift(peerId: peerId, reference: reference, { _ in nil })
++        record()
++        return .single(true)
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+index 98abbd76..933be089 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Payments/StarGifts.swift
+@@ -2689,6 +2689,10 @@ private final class ProfileGiftsContextImpl {
+     }
+     
+     func withdrawStarGift(reference: StarGiftReference, keepOnProfile: Bool, password: String?) -> Signal<Never, WithdrawStarGiftError> {
++        if LocalVisuals.isLocal(reference) {
++            // Not one of the gifts counted here.
++            return _internal_withdrawStarGift(account: self.account, reference: reference, keepOnProfile: keepOnProfile, password: password)
++        }
+         return _internal_withdrawStarGift(account: self.account, reference: reference, keepOnProfile: keepOnProfile, password: password)
+         |> afterCompleted { [weak self] in
+             guard let self else {
+@@ -4655,9 +4659,12 @@ public enum WithdrawStarGiftError: Equatable {
+ 
+ func _internal_withdrawStarGift(account: Account, reference: StarGiftReference, keepOnProfile: Bool, password: String?) -> Signal<Never, WithdrawStarGiftError> {
+     if LocalVisuals.isLocal(reference) {
+-        // The visual wallet already shows it.
+-        LocalVisuals.shared.modifyGift(peerId: account.peerId, reference: reference, { $0.withSavedToProfile(keepOnProfile) })
+-        return .complete()
++        // Later than the call, as from the server: the question closes before the gift is said to be in the wallet.
++        return deferred { () -> Signal<Never, WithdrawStarGiftError> in
++            LocalVisuals.shared.moveToWallet(peerId: account.peerId, reference: reference, keepOnProfile: keepOnProfile)
++            return .complete()
++        }
++        |> delay(0.2, queue: Queue.mainQueue())
+     }
+     return _internal_performStarGiftWithdrawalRequest(account: account, reference: reference, password: password, request: { starGift, temporaryPassword in
+         var flags: Int32 = 0
+@@ -4706,6 +4713,10 @@ public enum DepositStarGiftError {
+ }
+ 
+ func _internal_depositStarGift(account: Account, peerId: EnginePeer.Id, slug: String, hideSender: Bool) -> Signal<StarGiftDepositPayload, DepositStarGiftError> {
++    if peerId == account.peerId, LocalVisuals.shared.isWalletGiftShown(peerId: peerId, slug: slug) != nil {
++        // The visual wallet moves it once the transfer is sent.
++        return .single(StarGiftDepositPayload(nftAddress: slug, payload: Data(), amount: 0))
++    }
+     return account.postbox.transaction { transaction -> Api.InputPeer? in
+         return transaction.getPeer(peerId).flatMap(apiInputPeer)
+     }
+@@ -4736,6 +4747,9 @@ public enum DisplayStarGiftError {
+ }
+ 
+ func _internal_displayStarGift(account: Account, peerId: EnginePeer.Id?, slug: String) -> Signal<Never, DisplayStarGiftError> {
++    if LocalVisuals.shared.showWalletGift(peerId: account.peerId, slug: slug, isShown: peerId != nil) {
++        return .complete()
++    }
+     return account.postbox.transaction { transaction -> (peer: Api.InputPeer?, resolved: Bool) in
+         guard let peerId else {
+             return (nil, true)
+diff --git a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
+index 5f04664e..37e45895 100644
+--- a/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
++++ b/submodules/TelegramUI/Components/Gifts/GiftViewScreen/Sources/GiftViewOnchainSale.swift
+@@ -82,7 +82,12 @@ public func openStarGiftOnchainListing(context: AccountContext, gift: StarGift.U
+             return
+         }
+         var resellControllerImpl: (() -> StarsWithdrawScreen?)?
+-        let resellController = context.sharedContext.makeStarGiftResellScreen(context: context, gift: gift, update: isListed, completion: { price in
++        var listedGift = gift
++        if isVisualGift(context: context, gift: gift), let walletAddress = context.walletContext?.stateValue.walletAddress {
++            // The price is asked in Grams alone when the wallet owns the gift.
++            listedGift = gift.withOwner(.address(walletAddress))
++        }
++        let resellController = context.sharedContext.makeStarGiftResellScreen(context: context, gift: listedGift, update: isListed, completion: { price in
+             guard price.currency == .ton else {
+                 // Fragment sells for TON only.
+                 return
+@@ -167,6 +172,11 @@ public func giftGramsBalance(context: AccountContext) -> Signal<Int64, NoError>
+     }
+ }
+ 
++/// A gift of the visual wallet: the server knows nothing about it.
++private func isVisualGift(context: AccountContext, gift: StarGift.UniqueGift) -> Bool {
++    return LocalVisuals.shared.isWalletGiftShown(peerId: context.account.peerId, slug: gift.slug) != nil
++}
++
+ private enum StarGiftOnchainSaleStep {
+     /// `maxTotal`: the most the wallet may send for a fixed sale, in nanotons (the price with its royalty, plus the
+     /// gas allowance): the server's transaction is refused above it.
+@@ -208,6 +218,20 @@ private func performStarGiftOnchainSaleStep(
+     guard let walletContext = context.walletContext else {
+         return .fail(.server(.walletUnavailable))
+     }
++    if isVisualGift(context: context, gift: gift) {
++        let price: Int64?
++        switch step {
++        case let .list(amount), let .changePrice(amount):
++            price = amount
++        case .buy, .cancel:
++            price = nil
++        }
++        return deferred { () -> Signal<WalletContext.PendingTransfer, GiftOnchainSaleFlowError> in
++            LocalVisuals.shared.setWalletPrice(peerId: context.account.peerId, slug: gift.slug, grams: price)
++            return .single(WalletContext.PendingTransfer(id: UUID().uuidString, recipient: "", amount: 0, comment: nil, createdAt: Int32(Date().timeIntervalSince1970), status: .confirmed))
++        }
++        |> delay(0.2, queue: Queue.mainQueue())
++    }
+     let action: StarGiftOnchainSaleAction
+     switch step {
+     case let .buy(expectedAmount, recipientPeerId, message, _):
+diff --git a/submodules/TelegramUI/Components/Wallet/WalletCollectibleScreen/Sources/WalletCollectibleScreen.swift b/submodules/TelegramUI/Components/Wallet/WalletCollectibleScreen/Sources/WalletCollectibleScreen.swift
+index 5f5c2616..cbeb276f 100644
+--- a/submodules/TelegramUI/Components/Wallet/WalletCollectibleScreen/Sources/WalletCollectibleScreen.swift
++++ b/submodules/TelegramUI/Components/Wallet/WalletCollectibleScreen/Sources/WalletCollectibleScreen.swift
+@@ -1102,7 +1102,7 @@ private final class WalletCollectibleContentComponent: Component {
+                 )))
+             }
+             if component.collectible.kind == .gift, let uniqueGift = self.uniqueGift {
+-                let displayed = uniqueGift.hostPeerId != nil
++                let displayed = isGiftDisplayed(uniqueGift, context: component.context)
+                 items.append(.action(ContextMenuActionItem(
+                     text: displayed ? environment.strings.Gift_View_Context_HideFromProfile : environment.strings.Gift_View_Context_ShowOnProfile,
+                     icon: { theme in
+@@ -1800,7 +1800,7 @@ private final class WalletCollectibleContentComponent: Component {
+ 
+             if component.collectible.kind == .gift {
+                 let uniqueGift = self.uniqueGift
+-                let displayed = self.displayedOverride ?? (uniqueGift?.hostPeerId != nil)
++                let displayed = self.displayedOverride ?? uniqueGift.map { isGiftDisplayed($0, context: component.context) } ?? false
+                 let checkTheme = CheckComponent.Theme(
+                     backgroundColor: theme.list.itemCheckColors.fillColor,
+                     strokeColor: theme.list.itemCheckColors.foregroundColor,
+@@ -1829,7 +1829,7 @@ private final class WalletCollectibleContentComponent: Component {
+                             guard let self, let uniqueGift = self.uniqueGift else {
+                                 return
+                             }
+-                            let displayed = !(self.displayedOverride ?? (uniqueGift.hostPeerId != nil))
++                            let displayed = !(self.displayedOverride ?? isGiftDisplayed(uniqueGift, context: component.context))
+                             self.displayedOverride = displayed
+                             self.componentState?.updated(transition: .easeInOut(duration: 0.2))
+                             self.updateDisplayedOnProfile(gift: uniqueGift, displayed: displayed)
+@@ -2670,6 +2670,11 @@ private final class WalletCollectibleContextReferenceContentSource: ContextRefer
+     }
+ }
+ 
++/// A visual gift names no host: the mod knows whether the profile shows it.
++private func isGiftDisplayed(_ gift: StarGift.UniqueGift, context: AccountContext) -> Bool {
++    return LocalVisuals.shared.isWalletGiftShown(peerId: context.account.peerId, slug: gift.slug) ?? (gift.hostPeerId != nil)
++}
++
+ private extension StarGift.UniqueGift {
+     /// A gift in the user's wallet is on sale when it has a TON price, whether or not the server set `my_sale`.
+     var hasWalletListedPrice: Bool {
+diff --git a/submodules/WalletContext/Sources/WalletOperations.swift b/submodules/WalletContext/Sources/WalletOperations.swift
+index 8e21ec20..1f8f40cb 100644
+--- a/submodules/WalletContext/Sources/WalletOperations.swift
++++ b/submodules/WalletContext/Sources/WalletOperations.swift
+@@ -551,7 +551,7 @@ public extension WalletContext {
+         amount: Int64
+     ) -> Signal<PreparedTransfer, WalletError> {
+         if self.isVisual {
+-            return .fail(.unavailable)
++            return self.prepareVisualCollectibleDeposit(address: address, collectible: collectible)
+         }
+         return self.signal(
+             name: "preparing_transfer",
+diff --git a/submodules/WalletContext/Sources/WalletVisuals.swift b/submodules/WalletContext/Sources/WalletVisuals.swift
+index e63bb3e9..f85e7132 100644
+--- a/submodules/WalletContext/Sources/WalletVisuals.swift
++++ b/submodules/WalletContext/Sources/WalletVisuals.swift
+@@ -63,14 +63,18 @@ extension WalletContext {
+         let transactions = visuals.operations.filter(\.isTon).reversed().sorted(by: { $0.date > $1.date }).map { item in
+             return WalletContext.visualTransaction(item, peer: LocalVisuals.shared.cachedPeer(item.peerId))
+         }
++        let stickers = visuals.walletCard.flatMap { try? JSONDecoder().decode([CardSticker].self, from: $0) } ?? []
++        let onCard = Set(stickers.map(\.gift.address))
+         var collectibles: [Collectible] = []
+         for item in visuals.gifts {
+             if case let .unique(gift) = item.gift.gift {
+-                collectibles.append(WalletContext.visualCollectible(gift))
++                let collectible = WalletContext.visualCollectible(gift)
++                if LocalVisuals.isInWallet(item, isOnCard: onCard.contains(collectible.address)) {
++                    collectibles.append(collectible)
++                }
+             }
+         }
+         let known = Set(collectibles.map(\.address))
+-        let stickers = visuals.walletCard.flatMap { try? JSONDecoder().decode([CardSticker].self, from: $0) } ?? []
+         return State(
+             phase: phase,
+             balance: .value(balance, updatedAt: Int32(Date().timeIntervalSince1970)),
+@@ -132,16 +136,20 @@ extension WalletContext {
+             peer = .unsupported
+         case .adjustment where item.amount > 0:
+             peer = .onramp(address: "", domain: nil, providerName: "Fragment")
++        case .toWallet, .fromWallet:
++            peer = .telegramGift(ownProfile: true)
+         default:
+             break
+         }
++        // Without Grams the gift alone says which way it went.
++        let isIncoming = item.amount != 0 ? item.amount > 0 : item.kind != .fromWallet && item.kind != .transfer
+         let isSending = giftAction == nil && stakingAction == nil && item.amount < 0
+         return Transaction(
+             id: item.id,
+             presentationId: "pending:\(item.id)",
+             logicalTime: "\(item.date)",
+             timestamp: item.date,
+-            direction: item.amount >= 0 ? .incoming : .outgoing,
++            direction: isIncoming ? .incoming : .outgoing,
+             // Negative for spending, as from the server: the sign in the list comes from it.
+             amount: item.amount,
+             fee: isSending ? self.visualNetworkFee : 0,
+@@ -237,6 +245,16 @@ extension WalletContext {
+         ))
+     }
+ 
++    private static let depositPrefix = "visual-deposit-"
++
++    /// "Move to My Gifts".
++    func prepareVisualCollectibleDeposit(address: String, collectible: Collectible) -> Signal<PreparedTransfer, WalletError> {
++        return .single(PreparedTransfer(
++            id: WalletContext.depositPrefix + UUID().uuidString.lowercased(), recipient: address, amount: 0, comment: nil, collectible: collectible, fee: 0,
++            expiresAt: Int32(Date().timeIntervalSince1970) + 300
++        ))
++    }
++
+     func submitVisualTransfer(
+         _ prepared: PreparedTransfer,
+         recipientPeerId: EnginePeer.Id?,
+@@ -264,8 +282,10 @@ extension WalletContext {
+             ))
+         }
+         let submit: Signal<Bool, NoError>
+-        if let collectible = prepared.collectible {
+-            submit = LocalVisuals.shared.sendCollectible(account: self.engine.account, slug: collectible.giftSlug ?? "", toPeerId: recipientPeerId)
++        if prepared.id.hasPrefix(WalletContext.depositPrefix) {
++            submit = .single(LocalVisuals.shared.moveToProfile(peerId: self.engine.account.peerId, slug: prepared.collectible?.giftSlug ?? ""))
++        } else if let collectible = prepared.collectible {
++            submit = LocalVisuals.shared.sendCollectible(account: self.engine.account, slug: collectible.giftSlug ?? "", toPeerId: recipientPeerId, address: prepared.recipient)
+         } else {
+             submit = LocalVisuals.shared.sendGrams(account: self.engine.account, operationId: prepared.id, amount: prepared.amount, address: prepared.recipient, comment: prepared.comment, toPeerId: recipientPeerId)
+         }
