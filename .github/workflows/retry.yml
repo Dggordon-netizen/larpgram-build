@@ -6,9 +6,6 @@ on:
   workflow_run:
     workflows: [Сборка для айфона]
     types: [completed]
-  # Запасная проверка, если событие о падении не пришло.
-  schedule:
-    - cron: '8,38 * * * *'
   workflow_dispatch:
 
 permissions:
