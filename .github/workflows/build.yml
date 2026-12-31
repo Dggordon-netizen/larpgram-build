@@ -29,6 +29,10 @@ jobs:
           xcodebuild -version
           find /Applications -maxdepth 1 -name 'Xcode_*.app' ! -name 'Xcode_27.1*' -print0 | xargs -0 -I{} sudo rm -rf '{}'
           xcodebuild -downloadComponent MetalToolchain
+          # Скрипт сборки td спрашивает число ядер у sysctl, а Bazel не видит /usr/sbin.
+          # Без ответа make запускает сотни процессов сразу, и памяти не хватает.
+          sudo ln -sf /usr/sbin/sysctl /usr/local/bin/sysctl
+          env PATH=/bin:/usr/bin:/usr/local/bin sysctl -n hw.ncpu
           df -h /System/Volumes/Data | tail -1
 
       - name: Скачать исходники и наложить правки
